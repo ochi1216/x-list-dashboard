@@ -301,6 +301,9 @@
   #bkToast button { min-height: 48px; min-width: 96px; border-radius: 10px; border: 0; background: var(--accent); color: #fff; font-size: 16px; font-weight: 700; }
   #holdBulk { padding: 8px 4px 4px; }
   #holdBulk .btn { width: 100%; min-height: 48px; }
+  #holdBulk .btn + .btn { margin-top: 8px; }
+  #flowBulk { padding: 8px 0 0; }
+  #flowBulk .btn { width: 100%; min-height: 44px; }
   #plToast .msg { flex: 1; min-width: 0; line-height: 1.4; }
   #plToast button { min-height: 48px; min-width: 96px; border-radius: 10px; border: 0; background: var(--accent); color: #fff; font-size: 16px; font-weight: 700; }
   .ov-full { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 4; background: var(--bg); display: flex; flex-direction: column; justify-content: center; gap: 14px; padding: 24px 20px calc(24px + env(safe-area-inset-bottom)); text-align: center; }
@@ -440,6 +443,7 @@
       <button type="button" class="btn" id="btnFlow">🌊 流す</button>
       <button type="button" class="btn" id="btnList">📋 一覧</button>
     </div>
+    <div id="flowBulk"><button type="button" class="btn" id="btnFlowReadAll">✅ 流すを一括既読にする</button></div>
     <div id="digestCard" class="card" hidden></div>
     <button type="button" class="holdline" id="btnHoldToggle" aria-expanded="false"><span id="holdLabel">保留 0件</span><span id="holdCaret">›</span></button>
     <div id="holdList" hidden></div>
@@ -3194,12 +3198,12 @@ function renderHold(T) {
   const el = $("holdList");
   el.hidden = !holdOpen;
   if (!holdOpen) { el.innerHTML = ""; return; }
-  const bulk = `<div id="holdBulk"><button type="button" class="btn" id="btnHoldReadAll">✅ 保留をすべて既読にする</button></div>`;
+  const bulk = `<div id="holdBulk"><button type="button" class="btn" id="btnHoldReadAll">✅ 保留をすべて既読にする</button><button type="button" class="btn" id="btnHoldToSkim">🌊 点数1・2を流すへ移す</button></div>`;
   el.innerHTML = bulk + (T.hold.length ? T.hold.map(holdItemHtml).join("") : `<div class="muted" style="padding:12px">保留はありません。</div>`);
 }
 // ---- 保留の一括既読(日付に関係なく未読の保留すべて。サーバー側 bulk_read_hold / bulk_unread_hold)
 const BK_UNDO_MS = 8000;
-const BK = { at: null, n: 0, timer: null, busy: false };
+const BK = { at: null, n: 0, timer: null, busy: false, kind: "hold" };
 async function rpcJson(name, args) {
   try {
     const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${name}`, {
@@ -3233,15 +3237,86 @@ async function holdReadAll() {
       if (p.listen_tier === "hold" && !p.is_read) { p.is_read = true; p.read_via = "user"; p.read_at = r.at; }
     }
     listDirty = true;
-    BK.at = r.at; BK.n = r.n;
+    BK.at = r.at; BK.n = r.n; BK.kind = "hold";
     refreshToday();
     showBulkToast(`保留${r.n}件を既読にしました`, true);
+  } finally { BK.busy = false; }
+}
+// ---- 流すの一括既読(未読の流す全件。既定では点数4以上=枠超えで流すに回った分を残す。サーバー側 bulk_read_skim / bulk_unread_skim)
+async function skimReadAll() {
+  if (BK.busy) return;
+  BK.busy = true;
+  try {
+    const dry = await rpcJson("bulk_read_skim", { p_dry: true, p_include_high: false });
+    if (!dry || typeof dry.n !== "number") { showBulkToast("通信できませんでした。もう一度押してください", false); return; }
+    const nHigh = typeof dry.n_high === "number" ? dry.n_high : 0;
+    if (dry.n === 0 && nHigh === 0) { showBulkToast("未読の流すはありません", false); return; }
+    if (dry.n > 0 && !window.confirm(`流すの未読${dry.n}件を既読にします(点数4以上は除く)。よろしいですか`)) return;
+    let include = false;
+    if (nHigh > 0) include = window.confirm(`点数4以上の未読の流すが${nHigh}件あります(枠超えで流すに回った分)。これも既読にしますか?\nOK=含めて既読 / キャンセル=残す`);
+    if (dry.n === 0 && !include) return;
+    const r = await rpcJson("bulk_read_skim", { p_dry: false, p_include_high: include });
+    if (!r || typeof r.n !== "number" || !r.at) { showBulkToast("通信できませんでした。もう一度押してください", false); return; }
+    for (const p of allPosts) {
+      if (p.listen_tier === "skim" && !p.is_read && (include || scoreOrNeg(p) < LISTEN_THRESHOLD)) { p.is_read = true; p.read_via = "user"; p.read_at = r.at; }
+    }
+    listDirty = true;
+    BK.at = r.at; BK.n = r.n; BK.kind = "skim";
+    refreshToday();
+    showBulkToast(`流す${r.n}件を既読にしました`, true);
+  } finally { BK.busy = false; }
+}
+// ---- 保留→流すへ移す(点数1・2。手動降格は動かさない。サーバー側 bulk_hold_to_skim / bulk_undo_hold_to_skim)
+async function holdToSkim() {
+  if (BK.busy) return;
+  BK.busy = true;
+  try {
+    const dry = await rpcJson("bulk_hold_to_skim", { p_dry: true, p_scores: [1, 2] });
+    if (!dry || typeof dry.n !== "number") { showBulkToast("通信できませんでした。もう一度押してください", false); return; }
+    if (dry.n === 0) { showBulkToast("流すへ移せる保留はありません", false); return; }
+    const scores = [];
+    if (dry.n2 > 0) { if (!window.confirm(`点数2の保留${dry.n2}件を流すへ移します。よろしいですか`)) return; scores.push(2); }
+    if (dry.n1 > 0 && window.confirm(scores.length ? `点数1の保留${dry.n1}件も一緒に移しますか?\nOK=移す / キャンセル=点数2だけ` : `点数1の保留${dry.n1}件を流すへ移します。よろしいですか`)) scores.push(1);
+    if (!scores.length) return;
+    const r = await rpcJson("bulk_hold_to_skim", { p_dry: false, p_scores: scores });
+    if (!r || typeof r.n !== "number" || !r.at) { showBulkToast("通信できませんでした。もう一度押してください", false); return; }
+    for (const p of allPosts) {
+      if (p.listen_tier === "hold" && !p.is_read && p.manual_action !== "demote" && scores.includes(scoreNum(p))) { p.listen_tier = "skim"; p.tier_reason = "manual_bulk_skim"; p.tier_assigned_at = r.at; }
+    }
+    listDirty = true;
+    BK.at = r.at; BK.n = r.n; BK.kind = "move";
+    refreshToday();
+    showBulkToast(`${r.n}件を流すへ移しました`, true);
   } finally { BK.busy = false; }
 }
 async function undoHoldReadAll() {
   const at = BK.at;
   if (!at) return;
   clearTimeout(BK.timer);
+  if (BK.kind === "skim") {
+    const n = await rpcJson("bulk_unread_skim", { p_at: at });
+    if (n === null) { showBulkToast("取り消せませんでした。もう一度押してください", true); return; }
+    BK.at = null;
+    for (const p of allPosts) {
+      if (p.listen_tier === "skim" && p.is_read && p.read_via === "user" && p.read_at === at) { p.is_read = false; p.read_via = null; p.read_at = null; }
+    }
+    listDirty = true;
+    refreshToday();
+    showBulkToast(`${typeof n === "number" ? n : BK.n}件を未読に戻しました`, false);
+    return;
+  }
+  if (BK.kind === "move") {
+    const n = await rpcJson("bulk_undo_hold_to_skim", { p_at: at });
+    if (n === null) { showBulkToast("取り消せませんでした。もう一度押してください", true); return; }
+    BK.at = null;
+    for (const p of allPosts) {
+      if (p.listen_tier === "skim" && p.tier_reason === "manual_bulk_skim" && p.tier_assigned_at === at) { p.listen_tier = "hold"; p.tier_reason = "low_score"; }
+    }
+    listDirty = true;
+    refreshToday();
+    showBulkToast(`${typeof n === "number" ? n : BK.n}件を保留に戻しました`, false);
+    return;
+  }
   const n = await rpcJson("bulk_unread_hold", { p_at: at });
   if (n === null) { showBulkToast("取り消せませんでした。もう一度押してください", true); return; }
   BK.at = null;
@@ -3253,9 +3328,11 @@ async function undoHoldReadAll() {
   showBulkToast(`${typeof n === "number" ? n : BK.n}件を未読に戻しました`, false);
 }
 $("bkUndo").addEventListener("click", undoHoldReadAll);
+$("btnFlowReadAll").addEventListener("click", skimReadAll);
 $("btnHoldToggle").addEventListener("click", () => { holdOpen = !holdOpen; lsSet(K.holdOff, holdOpen ? "1" : "0"); refreshToday(); });
 $("holdList").addEventListener("click", (e) => {
   if (e.target.closest("#btnHoldReadAll")) { holdReadAll(); return; }
+  if (e.target.closest("#btnHoldToSkim")) { holdToSkim(); return; }
   const btn = e.target.closest("button[data-act=promote]");
   if (!btn) return;
   const url = btn.closest(".holditem").dataset.url;

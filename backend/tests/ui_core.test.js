@@ -80,7 +80,7 @@ const DIGEST = { day: dayKeyOf(NOW), generated_at: iso(NOW - 3600e3), model: "m"
 async function open(browser, base, o = {}) {
   const ctx = await browser.newContext({ viewport: { width: o.width || 390, height: o.height || 780 } });
   const page = await ctx.newPage();
-  const rec = { fb: [], fbList: o.fbList || [], fbReport: o.fbReport || { n: 0 }, bulk: [], bulkHold: o.bulkHold || 2, bulkFail: false, reads: [], patches: [], admin: [], errors: [], rpcMode: o.rpcMode || "ok", adminMode: o.adminMode || "ok", digest: o.digest === undefined ? "none" : o.digest, spoken: [] };
+  const rec = { fb: [], fbList: o.fbList || [], fbReport: o.fbReport || { n: 0 }, bulk: [], bulkHold: o.bulkHold || 2, skimN: o.skimN || 0, skimHigh: o.skimHigh || 0, moveN1: o.moveN1 || 0, moveN2: o.moveN2 || 0, bulkFail: false, reads: [], patches: [], admin: [], errors: [], rpcMode: o.rpcMode || "ok", adminMode: o.adminMode || "ok", digest: o.digest === undefined ? "none" : o.digest, spoken: [] };
   page.on("pageerror", (e) => rec.errors.push(e.message));
   await page.addInitScript(({ storage, speakMs, silentMs, noWake, width }) => {
     for (const [k, v] of Object.entries(storage || {})) { try { localStorage.setItem(k, v); } catch (e) { /* */ } }
@@ -126,6 +126,26 @@ async function open(browser, base, o = {}) {
     }
     if (req.method() === "POST" && url.includes("/rpc/feedback_list")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(rec.fbList) });
     if (req.method() === "POST" && url.includes("/rpc/feedback_report")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(rec.fbReport) });
+    if (req.method() === "POST" && url.includes("/rpc/bulk_read_skim")) {
+      const b = JSON.parse(req.postData() || "{}"); rec.bulk.push({ rpc: "skimread", dry: !!b.p_dry, high: !!b.p_include_high });
+      if (rec.bulkFail) return route.fulfill({ status: 500, contentType: "application/json", body: "{}" });
+      const n = b.p_include_high ? rec.skimN + rec.skimHigh : rec.skimN;
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(b.p_dry ? { n, n_high: rec.skimHigh } : { n, n_high: rec.skimHigh, at: "2026-11-05T05:00:00.123456+00:00" }) });
+    }
+    if (req.method() === "POST" && url.includes("/rpc/bulk_unread_skim")) {
+      const b = JSON.parse(req.postData() || "{}"); rec.bulk.push({ rpc: "skimunread", at: b.p_at });
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(rec.skimN) });
+    }
+    if (req.method() === "POST" && url.includes("/rpc/bulk_hold_to_skim")) {
+      const b = JSON.parse(req.postData() || "{}"); rec.bulk.push({ rpc: "move", dry: !!b.p_dry, scores: b.p_scores });
+      if (rec.bulkFail) return route.fulfill({ status: 500, contentType: "application/json", body: "{}" });
+      const n = (b.p_scores.includes(1) ? rec.moveN1 : 0) + (b.p_scores.includes(2) ? rec.moveN2 : 0);
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(b.p_dry ? { n, n1: rec.moveN1, n2: rec.moveN2 } : { n, at: "2026-11-05T06:00:00.123456+00:00" }) });
+    }
+    if (req.method() === "POST" && url.includes("/rpc/bulk_undo_hold_to_skim")) {
+      const b = JSON.parse(req.postData() || "{}"); rec.bulk.push({ rpc: "moveundo", at: b.p_at });
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(rec.moveN2) });
+    }
     if (req.method() === "POST" && url.includes("/rpc/bulk_read_hold")) {
       const b = JSON.parse(req.postData() || "{}"); rec.bulk.push({ rpc: "read", dry: !!b.p_dry });
       if (rec.bulkFail) return route.fulfill({ status: 500, contentType: "application/json", body: "{}" });
@@ -685,6 +705,44 @@ const noOverflow = (page) => page.evaluate(() => document.documentElement.scroll
     check("保留一括: 横スクロールなし・JSエラーなし", (await noOverflow(p)) && s.rec.errors.length === 0, JSON.stringify(s.rec.errors));
     await s.ctx.close();
   } catch (e) { check("保留の一括既読のテストが完走", false, e.stack); }
+
+  // ================================================================ 5d. 流すの一括既読・保留→流すへ移す
+  console.log("\n--- 5d. 流すの一括既読・保留→流すへ移す ---");
+  try {
+    const sp = [
+      mk(1, { listen_tier: "skim", tier_assigned_at: TODAY_T, score: 3 }),
+      mk(2, { listen_tier: "skim", tier_assigned_at: TODAY_T, score: null }),
+      mk(3, { listen_tier: "skim", tier_assigned_at: TODAY_T, score: 4 }),
+      mk(4, { listen_tier: "hold", tier_assigned_at: TODAY_T, score: 2 }),
+      mk(5, { listen_tier: "hold", tier_assigned_at: TODAY_T, score: 1 }),
+      mk(6, { listen_tier: "hold", tier_assigned_at: TODAY_T, score: 2, manual_action: "demote", manual_at: TODAY_T }),
+    ];
+    const s = await open(browser, base, { posts: sp, skimN: 2, skimHigh: 1, moveN1: 1, moveN2: 1 });
+    const p = s.page;
+    const dialogs = []; let answers = [true, false];
+    p.on("dialog", async (d) => { dialogs.push(d.message()); const a = answers.length ? answers.shift() : true; if (a) await d.accept(); else await d.dismiss(); });
+    check("流すの一括既読ボタンがある", await vis(p, "#btnFlowReadAll"));
+    await p.click("#btnFlowReadAll"); await sleep(400);
+    check("流す一括: 点数4以上は既定で除く(最初の確認=2件・次の確認で「残す」)", dialogs.length === 2 && dialogs[0].includes("流すの未読2件") && dialogs[1].includes("点数4以上") && dialogs[1].includes("1件"), JSON.stringify(dialogs));
+    const ex = s.rec.bulk.filter((b) => b.rpc === "skimread" && !b.dry);
+    check("流す一括: include_high=false で実行・取り消し帯が出る・流すは点数4の1件だけ残る", ex.length === 1 && ex[0].high === false && (await vis(p, "#bkToast")) && (await txt(p, "#bkToastMsg")).includes("流す2件") && (await txt(p, "#btnFlow")).includes("流す(1)"), JSON.stringify([ex, await txt(p, "#btnFlow")]));
+    await p.click("#bkUndo"); await sleep(400);
+    check("流す一括の取り消し: 時刻を渡して未読へ戻り、流すが3件に", s.rec.bulk.some((b) => b.rpc === "skimunread" && b.at === "2026-11-05T05:00:00.123456+00:00") && (await txt(p, "#btnFlow")).includes("流す(3)"), await txt(p, "#btnFlow"));
+    await p.click("#btnHoldToggle");
+    check("保留一覧に「点数1・2を流すへ移す」ボタンがある", await vis(p, "#btnHoldToSkim"));
+    dialogs.length = 0; answers = [true, false];
+    await p.click("#btnHoldToSkim"); await sleep(400);
+    const mv = s.rec.bulk.filter((b) => b.rpc === "move" && !b.dry);
+    check("移す: 点数2だけ確認OK・点数1はキャンセル→scores=[2]で実行", dialogs.length === 2 && dialogs[0].includes("点数2") && dialogs[1].includes("点数1") && mv.length === 1 && JSON.stringify(mv[0].scores) === "[2]", JSON.stringify([dialogs, mv]));
+    check("移した後: 流すが4件・保留から点数2が消え(手動降格は残る)・取り消し帯", (await txt(p, "#btnFlow")).includes("流す(4)") && (await txt(p, "#holdLabel")).includes("保留 2件") && (await txt(p, "#bkToastMsg")).includes("流すへ移しました"), JSON.stringify([await txt(p, "#btnFlow"), await txt(p, "#holdLabel")]));
+    await p.click("#bkUndo"); await sleep(400);
+    check("移すの取り消し: 保留3件・流す3件に戻る", s.rec.bulk.some((b) => b.rpc === "moveundo") && (await txt(p, "#holdLabel")).includes("保留 3件") && (await txt(p, "#btnFlow")).includes("流す(3)"), JSON.stringify([await txt(p, "#btnFlow"), await txt(p, "#holdLabel")]));
+    s.rec.bulkFail = true;
+    await p.click("#btnHoldToSkim"); await sleep(400);
+    check("移す: 通信失敗は状態を変えない", (await txt(p, "#bkToastMsg")).includes("通信できませんでした") && (await txt(p, "#holdLabel")).includes("保留 3件"));
+    check("流す・移す: 横スクロールなし・JSエラーなし", (await noOverflow(p)) && s.rec.errors.length === 0, JSON.stringify(s.rec.errors));
+    await s.ctx.close();
+  } catch (e) { check("流す一括・移すのテストが完走", false, e.stack); }
 
   // ================================================================ 6. 上部の帯(同時に1件・優先順)
   console.log("\n--- 6. 上部の帯 ---");

@@ -351,6 +351,68 @@ begin
     and has_function_privilege('anon', 'public.bulk_unread_hold(timestamptz)', 'execute'));
 end $$;
 
+-- ============ 010: 流すの一括既読 / 保留→流すの一括移動 ============
+do $$
+declare d jsonb; r jsonb; v_at timestamptz; n_un int; n_dry_changed int; n_old int; n_null int; r2 jsonb; v_back boolean; m jsonb; mat timestamptz; nund int; bad1 boolean := false; bad2 boolean := false; bad3 boolean := false; r3 jsonb;
+begin
+  truncate public.x_posts;
+  insert into public.x_posts(post_url, listen_tier, is_read, score) values
+    ('s_null', 'skim', false, null), ('s_3', 'skim', false, 3), ('s_4', 'skim', false, 4), ('s_5', 'skim', false, 5),
+    ('s_read', 'skim', true, 2), ('s_hold', 'hold', false, 1), ('s_listen', 'listen', false, 2);
+  set local role anon;
+  d := public.bulk_read_skim(true);
+  select count(*) into n_dry_changed from public.x_posts where is_read;
+  r := public.bulk_read_skim(false);
+  v_at := (r ->> 'at')::timestamptz;
+  r2 := public.bulk_read_skim(false);
+  n_un := public.bulk_unread_skim(v_at);
+  n_old := public.bulk_unread_skim(now() - interval '20 minutes');
+  n_null := public.bulk_unread_skim(null);
+  reset role;
+  perform pg_temp.chk('010 skim dry: 既定は点数4以上を除く2件(null,3)・n_highは2', (d ->> 'n')::int = 2 and (d ->> 'n_high')::int = 2, d::text);
+  perform pg_temp.chk('010 skim dry: 何も変更しない', n_dry_changed = 1, n_dry_changed::text);
+  perform pg_temp.chk('010 skim 実行: 4以上は残る・2回目は0件', (r ->> 'n')::int = 2 and (r2 ->> 'n')::int = 0
+    and (select not is_read from public.x_posts where post_url = 's_4') and (select not is_read from public.x_posts where post_url = 's_5'), r::text);
+  perform pg_temp.chk('010 skim 取り消し: 2件だけ未読へ(最初から既読のs_readは戻さない)', n_un = 2 and (select is_read from public.x_posts where post_url = 's_read')
+    and (select read_via is null and read_at is null from public.x_posts where post_url = 's_null'), n_un::text);
+  perform pg_temp.chk('010 skim 15分超・NULLでは戻さない', n_old = 0 and n_null = 0);
+  perform pg_temp.chk('010 skim: 保留・聴くは対象外', (select not is_read from public.x_posts where post_url = 's_hold') and (select not is_read from public.x_posts where post_url = 's_listen'));
+  set local role anon;
+  r3 := public.bulk_read_skim(false, true);
+  reset role;
+  perform pg_temp.chk('010 skim include_high=true: 4以上も既読(未読の流すが4件)', (r3 ->> 'n')::int = 4, r3::text);
+
+  truncate public.x_posts;
+  insert into public.x_posts(post_url, listen_tier, tier_initial, tier_reason, is_read, score, manual_action, tier_assigned_at) values
+    ('h1a', 'hold', 'hold', 'low_score', false, 1, null, now() - interval '3 days'), ('h1b', 'hold', 'hold', 'low_score', false, 1, null, now() - interval '3 days'),
+    ('h2a', 'hold', 'hold', 'low_score', false, 2, null, now() - interval '3 days'), ('h2dem', 'hold', 'skim', 'manual_demote', false, 2, 'demote', now() - interval '3 days'),
+    ('h2read', 'hold', 'hold', 'low_score', true, 2, null, now() - interval '3 days'), ('h_s3', 'skim', 'skim', 'below_threshold', false, 3, null, now() - interval '3 days');
+  set local role anon;
+  d := public.bulk_hold_to_skim(true, array[1, 2]);
+  begin perform public.bulk_hold_to_skim(true, null); exception when others then bad1 := true; end;
+  begin perform public.bulk_hold_to_skim(true, array[3]); exception when others then bad2 := true; end;
+  begin perform public.bulk_hold_to_skim(true, array[]::int[]); exception when others then bad3 := true; end;
+  m := public.bulk_hold_to_skim(false, array[2]);
+  mat := (m ->> 'at')::timestamptz;
+  n_un := public.bulk_undo_hold_to_skim(mat);
+  select listen_tier = 'hold' and tier_reason = 'low_score' into v_back from public.x_posts where post_url = 'h2a';
+  n_old := public.bulk_undo_hold_to_skim(now() - interval '20 minutes');
+  m := public.bulk_hold_to_skim(false, array[1, 2]);
+  reset role;
+  perform pg_temp.chk('010 移動 dry: 点数1=2件・点数2=1件(手動降格・既読・他区分は数えない)', (d ->> 'n')::int = 3 and (d ->> 'n1')::int = 2 and (d ->> 'n2')::int = 1, d::text);
+  perform pg_temp.chk('010 移動: 点数の指定は必須・1〜2以外は拒否', bad1 and bad2 and bad3);
+  perform pg_temp.chk('010 移動 取り消し: 1件だけ保留へ戻る', n_un = 1 and v_back, n_un::text);
+  perform pg_temp.chk('010 移動 取り消し: 15分超では戻さない', n_old = 0, n_old::text);
+  perform pg_temp.chk('010 移動 実行(1,2): 3件が流すへ・tier_reason=manual_bulk_skim・tier_assignedが今に更新', (m ->> 'n')::int = 3
+    and (select count(*) from public.x_posts where listen_tier = 'skim' and tier_reason = 'manual_bulk_skim' and tier_assigned_at > now() - interval '1 minute') = 3, m::text);
+  perform pg_temp.chk('010 移動: tier_initial(AIの判定)は変えない', (select tier_initial from public.x_posts where post_url = 'h1a') = 'hold');
+  perform pg_temp.chk('010 移動: 手動降格・既読の保留は動かさない', (select listen_tier from public.x_posts where post_url = 'h2dem') = 'hold' and (select listen_tier from public.x_posts where post_url = 'h2read') = 'hold');
+  perform pg_temp.chk('010 anon に EXECUTE がある', has_function_privilege('anon', 'public.bulk_read_skim(boolean,boolean)', 'execute')
+    and has_function_privilege('anon', 'public.bulk_unread_skim(timestamptz)', 'execute')
+    and has_function_privilege('anon', 'public.bulk_hold_to_skim(boolean,int[])', 'execute')
+    and has_function_privilege('anon', 'public.bulk_undo_hold_to_skim(timestamptz)', 'execute'));
+end $$;
+
 -- ============ 008: 👍👎フィードバック ============
 do $$
 declare r1 jsonb; r2 jsonb; r3 jsonb; r4 jsonb; r5 jsonb; v_n int; v_row record; l jsonb; rep jsonb; direct_ok boolean := false; bad1 boolean := false; bad2 boolean := false; n_after_del int; v_s3 text;
