@@ -126,7 +126,8 @@ Deno.serve(async (req: Request) => {
         p_task: task, p_owner: worker, p_limit: Math.min(MAX_CLAIM_POSTS, batch * maxJobs), p_lease_minutes: leaseMinutes,
       });
       if (lk.error) return jsonResponse({ ok: false, error: "claim_failed" }, 500);
-      const ids = ((lk.data ?? []) as { id: number }[]).map((r) => Number(r.id)).filter((n) => Number.isFinite(n));
+      // x_posts.id は本番では uuid。文字列のまま扱う(数値に変換しない)
+      const ids = ((lk.data ?? []) as { id: unknown }[]).map((r) => String(r.id ?? "")).filter((s) => s !== "");
       if (ids.length === 0) return jsonResponse({ ok: true, jobs: [], reason: "empty" });
 
       const cols = task === "score"
@@ -140,21 +141,21 @@ Deno.serve(async (req: Request) => {
       // deno-lint-ignore no-explicit-any
       const posts = (rows ?? []) as any[];
 
-      const toGemini: number[] = []; // Codex に回さない(Gemini 側が処理する)
-      const leftover: number[] = []; // 時間切れで手を付けなかった(仮押さえだけ外す)
+      const toGemini: string[] = []; // Codex に回さない(Gemini 側が処理する)
+      const leftover: string[] = []; // 時間切れで手を付けなかった(仮押さえだけ外す)
       // deno-lint-ignore no-explicit-any
       const forCodex: any[] = [];
       if (task === "score") {
         for (const p of posts) {
-          if (budget.expired()) { leftover.push(p.id); continue; }
+          if (budget.expired()) { leftover.push(String(p.id)); continue; }
           const k = await saveDupKey(supabase, p);
           const dup = await findEarlierDuplicate(supabase, p, k);
           // 重複・本文なし・短文はルールで決まる(LLM を使わない)。score-x-posts に任せる
-          if (classifyForScoring(p, dup) === "llm") forCodex.push(p); else toGemini.push(p.id);
+          if (classifyForScoring(p, dup) === "llm") forCodex.push(p); else toGemini.push(String(p.id));
         }
       } else {
         for (const p of posts) {
-          if (sumRoute(p) === "gemini") toGemini.push(p.id); else forCodex.push(p);
+          if (sumRoute(p) === "gemini") toGemini.push(String(p.id)); else forCodex.push(p);
         }
       }
       if (toGemini.length) await releaseIds(supabase, worker, task, toGemini);
@@ -172,10 +173,10 @@ Deno.serve(async (req: Request) => {
         const jobId = crypto.randomUUID();
         const { error } = await supabase.from("llm_jobs").insert({
           job_id: jobId, task, worker, lease_until: leaseUntil, status: "open", prompt_version: promptVersion,
-          items: g.map((p, i) => ({ rid: rids[i], post_id: p.id })),
+          items: g.map((p, i) => ({ rid: rids[i], post_id: String(p.id) })),
         });
         if (error) {
-          await unlease(supabase, worker, g.map((p) => p.id));
+          await unlease(supabase, worker, g.map((p) => String(p.id)));
           continue;
         }
         jobs.push({ job_id: jobId, task, n: g.length, prompt });
@@ -189,7 +190,7 @@ Deno.serve(async (req: Request) => {
       const { data: jobRows } = await supabase.from("llm_jobs").select("job_id,task,worker,status,items,prompt_version")
         .eq("job_id", jobId).eq("worker", worker).eq("status", "open").limit(1);
       const job = (jobRows ?? [])[0] as
-        | { job_id: string; task: Task; items: { rid: string; post_id: number }[]; prompt_version: string | null }
+        | { job_id: string; task: Task; items: { rid: string; post_id: string }[]; prompt_version: string | null }
         | undefined;
       if (!job) return jsonResponse({ ok: false, error: "job_not_found" }, 404);
       const task = job.task;
@@ -202,7 +203,7 @@ Deno.serve(async (req: Request) => {
         tokens_cached: metricNum(body.tokens_cached, 1e7),
         submitted_at: new Date().toISOString(),
       };
-      const postIds = items.map((it) => it.post_id);
+      const postIds = items.map((it) => String(it.post_id));
 
       const failAll = async (status: "failed" | "rejected", why: string) => {
         const n = await countFailure(supabase, worker, task, postIds);
@@ -223,14 +224,14 @@ Deno.serve(async (req: Request) => {
       const { data: rows, error: rowsErr } = await supabase.from("x_posts").select(cols).in("id", postIds);
       if (rowsErr) return jsonResponse({ ok: false, error: "read_failed" }, 500);
       // deno-lint-ignore no-explicit-any
-      const byId = new Map<number, any>(((rows ?? []) as any[]).map((r) => [Number(r.id), r]));
+      const byId = new Map<string, any>(((rows ?? []) as any[]).map((r) => [String(r.id), r]));
 
       const label = codexModelLabel(body.model);
       const budget = createBudget(TIME_BUDGET_MS);
       let written = 0, stale = 0;
-      const bad: number[] = [];
+      const bad: string[] = [];
       for (const it of items) {
-        const p = byId.get(it.post_id);
+        const p = byId.get(String(it.post_id));
         const nowIso = new Date().toISOString();
         if (!p || p.llm_lease_owner !== worker || !p.llm_lease_until || Date.parse(p.llm_lease_until) <= Date.now()
           || (task === "score" ? p.score_state !== null : p.gist !== null) || budget.expired()) {
@@ -239,7 +240,7 @@ Deno.serve(async (req: Request) => {
         }
         if (task === "score") {
           const r = checkScoreItem(matched.get(it.rid), p, capOpinion);
-          if (!r) { bad.push(p.id); continue; }
+          if (!r) { bad.push(String(p.id)); continue; }
           const { data: up, error } = await supabase.from("x_posts").update({
             score: r.score, score_raw: r.raw, score_kind: r.kind, score_reason: r.reason, cap_reason: r.capReason,
             interest: r.interest, score_state: "scored", scored_model: label, scored_at: nowIso,
@@ -255,7 +256,7 @@ Deno.serve(async (req: Request) => {
           });
         } else {
           const r = checkSumItem(matched.get(it.rid));
-          if (!r) { bad.push(p.id); continue; }
+          if (!r) { bad.push(String(p.id)); continue; }
           const { data: up, error } = await supabase.from("x_posts").update({
             gist: r.gist, summary: r.summary, summarized_at: nowIso, llm_lease_until: null, llm_lease_owner: null,
           }).eq("id", p.id).is("gist", null).eq("llm_lease_owner", worker).gt("llm_lease_until", nowIso).select("id");
@@ -283,26 +284,26 @@ const releasedCol = (task: Task) => (task === "sum" ? "codex_sum_released_at" : 
 const attemptsCol = (task: Task) => (task === "sum" ? "codex_sum_attempts" : "codex_score_attempts");
 
 // 手放す(Gemini がすぐ拾えるようにする)。自分の仮押さえだけ。
-async function releaseIds(db: Db, worker: string, task: Task, ids: number[]): Promise<void> {
+async function releaseIds(db: Db, worker: string, task: Task, ids: string[]): Promise<void> {
   if (!ids.length) return;
   await db.from("x_posts").update({ [releasedCol(task)]: new Date().toISOString(), llm_lease_until: null, llm_lease_owner: null })
     .in("id", ids).eq("llm_lease_owner", worker);
 }
 
 // 仮押さえだけ外す(次の claim でまた Codex が拾える)。
-async function unlease(db: Db, worker: string, ids: number[]): Promise<void> {
+async function unlease(db: Db, worker: string, ids: string[]): Promise<void> {
   if (!ids.length) return;
   await db.from("x_posts").update({ llm_lease_until: null, llm_lease_owner: null }).in("id", ids).eq("llm_lease_owner", worker);
 }
 
 // Codex の失敗を1回数える。2回目なら手放して Gemini に渡す。共通の失敗回数(summary_attempts/score_attempts)は増やさない。
 // 戻り値: Gemini に渡した件数
-async function countFailure(db: Db, worker: string, task: Task, ids: number[]): Promise<number> {
+async function countFailure(db: Db, worker: string, task: Task, ids: string[]): Promise<number> {
   if (!ids.length) return 0;
   const col = attemptsCol(task);
   const { data } = await db.from("x_posts").select(`id,${col}`).in("id", ids).eq("llm_lease_owner", worker);
   let handed = 0;
-  for (const r of (data ?? []) as Record<string, number>[]) {
+  for (const r of (data ?? []) as Record<string, unknown>[]) {
     const n = (Number(r[col]) || 0) + 1;
     const patch: Record<string, unknown> = { [col]: n, llm_lease_until: null, llm_lease_owner: null };
     if (n >= MAX_ATTEMPTS_CODEX) { patch[releasedCol(task)] = new Date().toISOString(); handed++; }

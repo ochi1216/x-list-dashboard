@@ -14,7 +14,8 @@ alter table public.x_posts add column if not exists codex_sum_released_at timest
 alter table public.x_posts add column if not exists codex_score_released_at timestamptz;
 alter table public.x_posts add column if not exists codex_sum_attempts int not null default 0;
 alter table public.x_posts add column if not exists codex_score_attempts int not null default 0;
--- anon には列単位の権限しか無い(006)。新しい列は付与しないので、公開の画面からは読めない。
+-- anon は x_posts を表単位で読める(書けるのは is_read / is_starred だけ)。新しい列も読めるが、中身は仮押さえの時刻・
+-- ワーカーの ID(PC が作る乱数。個人の情報を入れない)・失敗回数だけで、秘密は入れない。
 
 create index if not exists x_posts_llm_lease_owner_idx on public.x_posts (llm_lease_owner) where llm_lease_owner is not null;
 
@@ -82,9 +83,10 @@ grant select on table public.x_posts_gemini_sum, public.x_posts_gemini_score to 
 
 -- ---------- 仮押さえ(x-llm-jobs だけが呼ぶ) ----------
 -- 未処理で、Codex の失敗が2回未満・手放していない・仮押さえが無い(切れた)投稿を、新しい順に最大 p_limit 件押さえる。
+-- 戻り値の id は文字列(本番の x_posts.id は uuid。試験DBは bigint。どちらでも同じに扱えるように)。
 -- codex_first のときは待ちの時間内のものだけ(過ぎたものは Gemini が拾うので、取り合いにしない)。
 create or replace function public.llm_claim(p_task text, p_owner text, p_limit int, p_lease_minutes int)
-returns table(id bigint) language plpgsql security definer set search_path = public, pg_temp as $$
+returns table(id text) language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_backend text := coalesce(public.cfg('llm_backend_x') #>> '{}', 'gemini');
   v_grace interval := make_interval(mins => greatest(0, least(1440, coalesce(public.cfg_num('llm_grace_minutes', 60), 60)::int)));
@@ -107,7 +109,7 @@ begin
        for update skip locked)
     update public.x_posts x set llm_lease_until = now() + v_lease, llm_lease_owner = p_owner
       from c where x.id = c.id
-    returning x.id;
+    returning x.id::text;
   elsif p_task = 'score' then
     v_from := public.score_pool_from();
     if v_from is null or not public.cfg_bool('score_enabled', true) then return; end if;
@@ -124,7 +126,7 @@ begin
        for update skip locked)
     update public.x_posts x set llm_lease_until = now() + v_lease, llm_lease_owner = p_owner
       from c where x.id = c.id
-    returning x.id;
+    returning x.id::text;
   end if;
 end $$;
 revoke all on function public.llm_claim(text, text, int, int) from public, anon, authenticated;

@@ -103,7 +103,7 @@ export function hasEarlierDuplicate(self: DupSelf, cands: DupCand[], windowDays 
 }
 
 export interface PrepPost {
-  id: number;
+  id: string | number; // 本番の x_posts.id は uuid
   post_url: string;
   author_handle: string | null;
   content: string | null;

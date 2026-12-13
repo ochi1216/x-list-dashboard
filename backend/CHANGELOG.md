@@ -6,6 +6,7 @@
 - 新関数 `x-llm-jobs`(PC 専用の秘密だけ。claim / submit / release / report / status)。問題文・答えの検査(ID の完全一致・本番と同じ上限・秘密の形の文字列)・書き戻し(自分の仮押さえが有効で未処理の投稿だけ)はサーバー側。Codex で2回失敗した投稿は手放して Gemini へ(共通の失敗回数は増やさない)。
 - 変更: summarize-x-post・score-x-posts は定期の対象をビューから読む(手動の post_url 指定は今までどおり)。採点の前処理(重複の鍵・先行投稿の判定)を `_shared/scoring.ts` へ、要約の文面と分類を `_shared/summary_prompt.ts` へ移した(文面は一字一句同じ・x-llm-jobs と共用)。認証に呼び出し元 `pc`(x-llm-jobs でだけ照合)。admin-api に新しい設定キー(`llm_backend_x` はパスフレーズの再入力が必要)。build.sh はソースの `../_shared/<名前>.ts` と共通部品どうしの import を配備物で `./_<名前>.ts` に書き換える。
 - テスト: 単体 268件(新規: codex_jobs 13件・auth 1件)、結合 64手順(既存)+ 10手順(新規 codex.test.ts)がすべて合格(Windows・Node 24・Deno 2.9)。SQL 試験(tests/sql)に 011 の項目を足したが、この PC に Postgres が無いため**未実行**。
+- 本番の試し流し(巻き戻し付き)で、本番の x_posts.id が uuid(試験DB・モックは数値)だと分かり、`llm_claim` の戻り値を text に、x-llm-jobs の ID の扱いを文字列にした。モックの x_posts.id も uuid にした(数値を前提にした実装を試験で見つけるため)。
 - 本番への反映は未実施(手順は RUNBOOK「追加: Codex 移管の受け口(v1.7.0)」)。反映しても `llm_backend_x='gemini'` のあいだは動きが変わらない。
 
 ## v1.6.0 (2026-11-05) 流すの一括既読・保留から流すへ移す

@@ -38,7 +38,8 @@ export function clampBatch(v: unknown, def: number): number {
 }
 
 // ---------- 採点 ----------
-export interface ScorePost extends PostLike { id: number; post_url: string }
+// id は本番では uuid(文字列)。試験では数値もある
+export interface ScorePost extends PostLike { id: string | number; post_url: string }
 
 // 採点の問題の分け方: 指示文が混じっていそうな投稿は単独にし(ほかの投稿の採点を巻き込まない)、残りを batch 件ずつ。
 export function planScoreJobs<T extends ScorePost>(posts: T[], batch: number): T[][] {
@@ -90,7 +91,7 @@ export function checkScoreItem(obj: unknown, post: PostLike, capOpinion: boolean
 }
 
 // ---------- 要約 ----------
-export interface SumPost { id: number; post_url: string; author_handle: string | null; author_name: string | null; content: string | null; image_urls: unknown }
+export interface SumPost { id: string | number; post_url: string; author_handle: string | null; author_name: string | null; content: string | null; image_urls: unknown }
 export type SumRoute = "long" | "short_en" | "gemini";
 
 // Codex に回すのは、画像の解析が要らない長文と短い英語だけ。短い日本語(そのまま採用)・本文なし・画像の解析が要るものは Gemini 側へ。

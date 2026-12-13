@@ -9,7 +9,7 @@
 x_postsはanonが読めるが、書けるのは `is_read`/`is_starred` と RPC `mark_read(p_url, p_via)` のみ。
 
 ## x_posts 新規列(加算済み)
-score, score_raw, score_kind, score_reason, cap_reason, interest, score_state(null|scored|rule|skipped|failed), scored_model, scored_at, profile_version, score_attempts, speech_title, speech_body, speech_model, speech_at, dup_key, batch_key, listen_tier(listen|skim|hold), tier_reason, tier_assigned_at, tier_initial, threshold_version, manual_action(promote|demote), manual_at, read_via(user|listen|flow|auto72h), read_at, ref_url/ref_title/ref_desc/quoted_text/ref_status/ref_summary(Phase 5・列のみ)、llm_lease_until/llm_lease_owner/codex_sum_released_at/codex_score_released_at/codex_sum_attempts/codex_score_attempts(011・Codex への移管。anon は読めない)。
+score, score_raw, score_kind, score_reason, cap_reason, interest, score_state(null|scored|rule|skipped|failed), scored_model, scored_at, profile_version, score_attempts, speech_title, speech_body, speech_model, speech_at, dup_key, batch_key, listen_tier(listen|skim|hold), tier_reason, tier_assigned_at, tier_initial, threshold_version, manual_action(promote|demote), manual_at, read_via(user|listen|flow|auto72h), read_at, ref_url/ref_title/ref_desc/quoted_text/ref_status/ref_summary(Phase 5・列のみ)、llm_lease_until/llm_lease_owner/codex_sum_released_at/codex_score_released_at/codex_sum_attempts/codex_score_attempts(011・Codex への移管。anon は読めるが書けない。秘密は入れない。llm_lease_owner は PC が作る乱数の ID で、個人の情報を入れない)。
 score_kind の値: `duplicate|announce|ref_only|primary|news|numbers|howto|explain|opinion|none`(優先順は左から: 重複>告知宣伝>参照のみ>一次情報>新発表>数値・比較>手順・実践>解説>意見・感想)。
 
 ## 基盤テーブル(RLS有効・anon不可・サービスロールのみ)
@@ -25,7 +25,7 @@ tuning_config(key,value jsonb,note,updated_at,updated_by) / tuning_config_histor
 - `finalize_tiers(p_force)` → `{batches:[{batch,slot,n,listen,skim,hold,alloc_sec,used_sec,forced}]}` / `tier_maintenance()` / `snapshot_post_scores()`
 - `refresh_cost_monthly(month,finalize)`、`notify_ops()`、`notify_test()`、`ping_healthcheck(kind)`、`cost_watch()`、`ops_bootstrap()`
 - `gemini_ok(p_base,p_lease_until,p_released_at)` boolean(011): Gemini が手を付けてよいか。gemini=常に true / codex_first=仮押さえ中は false、手放した・起点から llm_grace_minutes を過ぎたら true / codex_only=手放したものだけ true。ビュー `x_posts_gemini_sum`(起点 fetched_at)・`x_posts_gemini_score`(起点 coalesce(summarized_at,fetched_at))がこれで絞る(サービスロールのみ)。
-- `llm_claim(p_task,p_owner,p_limit,p_lease_minutes)` → setof id(011): sum|score の未処理を新しい順に `for update skip locked` で仮押さえ。gemini のときは何も返さない。
+- `llm_claim(p_task,p_owner,p_limit,p_lease_minutes)` → setof id(text。本番の x_posts.id は uuid)(011): sum|score の未処理を新しい順に `for update skip locked` で仮押さえ。gemini のときは何も返さない。
 anon可能なRPC: `mark_read(p_url,p_via)` のみ。
 
 ## 設定キー(tuning_config)

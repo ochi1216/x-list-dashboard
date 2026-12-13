@@ -223,7 +223,9 @@ export class MockSupabase {
 
   addPost(p: Row): Row {
     const n = (this.serial.x_posts ?? 0) + 1;
+    this.serial.x_posts = n; // id を uuid にしたので、名前・URL の連番はここで進める
     return this.insert("x_posts", {
+      id: crypto.randomUUID(), // 本番の x_posts.id は uuid(数値を前提にした実装を試験で見つけるため)
       list_name: "FollowList-AI", author_handle: `user${n}`, author_name: `User ${n}`, content: "", post_url: `https://x.com/user${n}/status/${1000 + n}`,
       posted_at: new Date().toISOString(), fetched_at: new Date().toISOString(), is_starred: false, is_read: false,
       summary: null, gist: null, summarized_at: null, tags: null, image_urls: [], score: null, score_state: null,

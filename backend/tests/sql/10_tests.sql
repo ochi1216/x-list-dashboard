@@ -539,7 +539,8 @@ begin
     not has_table_privilege('anon', 'public.llm_jobs', 'select') and not has_table_privilege('anon', 'public.x_posts_gemini_sum', 'select')
     and not has_table_privilege('anon', 'public.x_posts_gemini_score', 'select'));
   perform pg_temp.chk('011 anon は llm_claim を実行できない', not has_function_privilege('anon', 'public.llm_claim(text,text,int,int)', 'execute'));
-  perform pg_temp.chk('011 anon は新しい列を読めない', not has_column_privilege('anon', 'public.x_posts', 'llm_lease_owner', 'select'));
+  perform pg_temp.chk('011 anon は新しい列を書けない', not has_column_privilege('anon', 'public.x_posts', 'llm_lease_owner', 'update')
+    and not has_column_privilege('anon', 'public.x_posts', 'codex_sum_released_at', 'update'));
   perform pg_temp.chk('011 PC の秘密が作られている(64文字)', length(public.get_secret('xd_pipeline_secret_pc')) = 64);
   perform pg_temp.chk('011 設定の初期値は gemini 以外を入れない(既にあれば変えない)',
     (select count(*) from public.tuning_config where key in ('llm_grace_minutes', 'codex_score_batch', 'codex_sum_batch', 'codex_lease_minutes')) = 4);
