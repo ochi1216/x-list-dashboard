@@ -50,10 +50,16 @@ test("プロンプト・スキーマ・分類関数は原本(legacy v7)と一字
   assert.equal(IMAGE_PROMPT, grab("IMAGE_PROMPT"));
   assert.deepEqual(RESPONSE_SCHEMA, { type: "OBJECT", properties: { gist: { type: "STRING" }, summary: { type: "STRING" } }, required: ["gist", "summary"] });
   // 関数本体のテキストが原本と一致する
+  // classifyContent・needsImageAnalysis は _shared/summary_prompt.ts へ移した(x-llm-jobs と共用)
+  const fileOf: Record<string, string> = {
+    classifyContent: "../functions/_shared/summary_prompt.ts",
+    needsImageAnalysis: "../functions/_shared/summary_prompt.ts",
+    toSmallVariant: "../functions/summarize-x-post/logic.ts",
+  };
   for (const fnName of ["classifyContent", "needsImageAnalysis", "toSmallVariant"]) {
     const re = new RegExp("function " + fnName + "\\([\\s\\S]*?\\n}\\n");
     const a = legacy.match(re)![0];
-    const logic = readFileSync(new URL("../functions/summarize-x-post/logic.ts", import.meta.url), "utf8");
+    const logic = readFileSync(new URL(fileOf[fnName], import.meta.url), "utf8");
     const b = logic.match(re)![0];
     assert.equal(b, a, fnName);
   }

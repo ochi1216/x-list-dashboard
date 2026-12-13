@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  envErrorDetail, failureClass, failureUpdate, hasEarlierDuplicate, mapPool, parseCfg, ruleFields, sanitize, speechDecision, targetFrom, wantRescore,
+  envErrorDetail, failureClass, failureUpdate, mapPool, parseCfg, ruleFields, sanitize, speechDecision, targetFrom, wantRescore,
 } from "../functions/score-x-posts/logic.ts";
+import { hasEarlierDuplicate } from "../functions/_shared/scoring.ts";
 
 test("parseCfg と targetFrom", () => {
   const c = parseCfg([

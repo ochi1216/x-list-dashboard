@@ -11,8 +11,10 @@ export type Row = Record<string, any>;
 
 const SERIAL_TABLES = new Set([
   "llm_usage", "ops_events", "tuning_config_history", "score_runs", "x_posts", "news_articles", "score_labels",
-  "ti_video_transcripts",
+  "ti_video_transcripts", "llm_jobs",
 ]);
+// 011 のビュー(Gemini が手を付けてよい投稿)。GET だけ。判定は gemini_ok() の写し(MockSupabase.geminiOk)。
+const GATE_VIEWS: Record<string, "sum" | "score"> = { x_posts_gemini_sum: "sum", x_posts_gemini_score: "score" };
 const PKS: Record<string, string[]> = {
   tuning_config: ["key"], admin_ops: ["op_id"], admin_auth: ["id"], model_config: ["model"], model_state: ["id"],
   digest_daily: ["day"], digest_week: ["week_start"], digest_summaries: ["list_name", "period_type"],
@@ -180,6 +182,7 @@ export class MockSupabase {
     for (const [key, value] of Object.entries(cfg)) this.insert("tuning_config", { key, value, updated_at: new Date().toISOString() });
     this.secrets.set("xd_pipeline_secret_cron", "cron-secret-aaaaaaaaaaaa");
     this.secrets.set("xd_pipeline_secret_win", "win-secret-bbbbbbbbbbbb");
+    this.secrets.set("xd_pipeline_secret_pc", "pc-secret-cccccccccccc");
     this.secrets.set("xd_admin_token_key", "admin-token-signing-key-0123456789abcdef");
     this.secrets.set("xd_ntfy_topic", "xd-test-topic-123");
     for (const [m, enabled] of [["gemini-2.5-flash", true], ["gemini-3.5-flash", true], ["gemini-3.1-flash", false]] as const) {
@@ -224,7 +227,9 @@ export class MockSupabase {
       list_name: "FollowList-AI", author_handle: `user${n}`, author_name: `User ${n}`, content: "", post_url: `https://x.com/user${n}/status/${1000 + n}`,
       posted_at: new Date().toISOString(), fetched_at: new Date().toISOString(), is_starred: false, is_read: false,
       summary: null, gist: null, summarized_at: null, tags: null, image_urls: [], score: null, score_state: null,
-      score_attempts: 0, summary_attempts: 0, dup_key: null, listen_tier: null, speech_body: null, speech_at: null, manual_action: null, ...p,
+      score_attempts: 0, summary_attempts: 0, dup_key: null, listen_tier: null, speech_body: null, speech_at: null, manual_action: null,
+      llm_lease_until: null, llm_lease_owner: null, codex_sum_released_at: null, codex_score_released_at: null,
+      codex_sum_attempts: 0, codex_score_attempts: 0, ...p,
     });
   }
 
@@ -290,7 +295,9 @@ export class MockSupabase {
     const prefer = req.headers.get("prefer") ?? "";
     const wantRep = prefer.includes("return=representation");
     const single = (req.headers.get("accept") ?? "").includes("vnd.pgrst.object");
-    const t = this.rows(table);
+    const view = GATE_VIEWS[table];
+    if (view && req.method !== "GET" && req.method !== "HEAD") return done(405, { message: "view is read-only" });
+    const t = view ? this.rows("x_posts").filter((r) => this.gateOk(view, r)) : this.rows(table);
 
     const reply = (rows: Row[], status: number, total?: number) => {
       const headers: Record<string, string> = {};
@@ -433,8 +440,56 @@ export class MockSupabase {
         return [{ list_no: last + 1, created: pool.length }];
       }
       case "author_scoreboard": return [];
+      case "llm_claim": return this.llmClaim(a.p_task, a.p_owner, Number(a.p_limit), Number(a.p_lease_minutes));
       default: return undefined;
     }
+  }
+
+  // ---- 011: Codex への移管(本番SQLの写し) ----
+  graceMs(): number {
+    const n = Number(this.cfg("llm_grace_minutes", 60));
+    return Math.max(0, Math.min(1440, Number.isFinite(n) ? Math.round(n) : 60)) * 60_000;
+  }
+  backend(): string {
+    const v = this.cfg("llm_backend_x", "gemini");
+    return typeof v === "string" ? v : "gemini";
+  }
+  // gemini_ok(p_base, p_lease_until, p_released_at)
+  geminiOk(base: string | null, leaseUntil: string | null, releasedAt: string | null, nowMs = Date.now()): boolean {
+    const b = this.backend();
+    const leased = leaseUntil != null && Date.parse(leaseUntil) >= nowMs;
+    if (b === "codex_first") return !leased && (releasedAt != null || (base != null && Date.parse(base) < nowMs - this.graceMs()));
+    if (b === "codex_only") return !leased && releasedAt != null;
+    return true;
+  }
+  gateOk(task: "sum" | "score", r: Row): boolean {
+    return task === "sum"
+      ? this.geminiOk(r.fetched_at, r.llm_lease_until, r.codex_sum_released_at)
+      : this.geminiOk(r.summarized_at ?? r.fetched_at, r.llm_lease_until, r.codex_score_released_at);
+  }
+  llmClaim(task: string, owner: string, limit: number, leaseMin: number): Row[] {
+    const b = this.backend();
+    if ((b !== "codex_first" && b !== "codex_only") || !owner) return [];
+    const now = Date.now();
+    const grace = this.graceMs();
+    const lim = Math.max(1, Math.min(100, Number.isFinite(limit) ? limit : 10));
+    const lease = Math.max(5, Math.min(60, Number.isFinite(leaseMin) ? leaseMin : 20)) * 60_000;
+    const free = (r: Row) => r.llm_lease_until == null || Date.parse(r.llm_lease_until) < now;
+    let pool: Row[];
+    if (task === "sum") {
+      pool = this.rows("x_posts").filter((r) => r.gist == null && (r.summary_attempts ?? 0) < 3 && r.codex_sum_released_at == null
+        && (r.codex_sum_attempts ?? 0) < 2 && Date.parse(r.fetched_at) > now - 3 * 86400_000 && free(r)
+        && (b === "codex_only" || Date.parse(r.fetched_at) >= now - grace));
+    } else if (task === "score") {
+      const from = this.cfg("backfill_enabled", false) === true && this.cfg("score_backfill_from") ? this.cfg("score_backfill_from") : this.cfg("tier_scope_from");
+      if (!from || this.cfg("score_enabled", true) === false) return [];
+      pool = this.rows("x_posts").filter((r) => r.summary != null && r.score_state == null && (r.score_attempts ?? 0) < 3
+        && r.codex_score_released_at == null && (r.codex_score_attempts ?? 0) < 2 && Date.parse(r.fetched_at) >= Date.parse(String(from)) && free(r)
+        && (b === "codex_only" || Date.parse(r.summarized_at ?? r.fetched_at) >= now - grace));
+    } else return [];
+    pool = sortRows(pool, "fetched_at.desc").slice(0, lim);
+    for (const r of pool) { r.llm_lease_until = new Date(now + lease).toISOString(); r.llm_lease_owner = owner; }
+    return pool.map((r) => ({ id: r.id }));
   }
 
   costGuard(purpose: string, grp: string, nowMs: number): Row {

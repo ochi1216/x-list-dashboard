@@ -74,6 +74,74 @@ export function classifyForScoring(post: PostLike, isDuplicate = false): Scoring
   return "llm";
 }
 
+// ---------- 採点の前処理(重複の鍵の保存・先行する重複投稿の判定) ----------
+// score-x-posts と x-llm-jobs が同じものを使う。DB クライアントは呼び出し側から渡す。
+export const DUP_WINDOW_DAYS = 14;
+export const DAY_MS = 86_400_000;
+
+export interface DupSelf { post_url: string; posted_at?: string | null; fetched_at?: string | null }
+export interface DupCand { post_url: string; posted_at?: string | null }
+
+function ts(v: string | null | undefined): number | null {
+  if (!v) return null;
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? null : t;
+}
+
+// 自分より前(posted_at が小さい。同時刻は post_url 昇順で小さい)かつ14日以内の同一dup_key投稿があるか
+export function hasEarlierDuplicate(self: DupSelf, cands: DupCand[], windowDays = DUP_WINDOW_DAYS): boolean {
+  const mine = ts(self.posted_at) ?? ts(self.fetched_at);
+  if (mine === null) return false;
+  const from = mine - windowDays * DAY_MS;
+  for (const c of cands) {
+    if (c.post_url === self.post_url) continue;
+    const t = ts(c.posted_at);
+    if (t === null || t < from || t > mine) continue;
+    if (t < mine || (t === mine && c.post_url < self.post_url)) return true;
+  }
+  return false;
+}
+
+export interface PrepPost {
+  id: number;
+  post_url: string;
+  author_handle: string | null;
+  content: string | null;
+  posted_at: string | null;
+  fetched_at: string | null;
+  dup_key: string | null;
+}
+
+// supabase-js のクライアント(型は呼び出し側の any をそのまま受ける)
+// deno-lint-ignore no-explicit-any
+type Db = any;
+
+// 重複の鍵を計算し、変わっていれば保存する。戻り値は鍵(本文が無ければ null)。
+export async function saveDupKey(db: Db, p: PrepPost): Promise<string | null> {
+  const k = normalizeBody(p.content) ? await dupKey(p.author_handle, p.content) : null;
+  if (k !== p.dup_key) {
+    await db.from("x_posts").update({ dup_key: k }).eq("id", p.id);
+    p.dup_key = k;
+  }
+  return k;
+}
+
+// 同じ鍵で、14日以内に先行する投稿(x_posts と、削除済みの記録 post_scores)があるか
+export async function findEarlierDuplicate(db: Db, p: PrepPost, k: string | null): Promise<boolean> {
+  if (!k) return false;
+  const mine = p.posted_at ?? p.fetched_at;
+  if (!mine) return false;
+  const lo = new Date(Date.parse(mine) - DUP_WINDOW_DAYS * DAY_MS).toISOString();
+  const [a, b] = await Promise.all([
+    db.from("x_posts").select("post_url,posted_at").eq("dup_key", k)
+      .neq("post_url", p.post_url).gte("posted_at", lo).lte("posted_at", mine).limit(20),
+    db.from("post_scores").select("post_url,posted_at").eq("dup_key", k)
+      .neq("post_url", p.post_url).gte("posted_at", lo).lte("posted_at", mine).limit(20),
+  ]);
+  const cands = [...((a.data ?? []) as DupCand[]), ...((b.data ?? []) as DupCand[])];
+  return hasEarlierDuplicate(p, cands);
+}
+
 // ---------- 採点入力・プロンプト ----------
 
 // <post> タグの除去(脱出対策)。`</post >`・`< / post >`・全角 `＜/post＞`・全角英字も無害化する。

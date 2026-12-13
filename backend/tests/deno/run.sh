@@ -10,3 +10,4 @@ for d in "$ROOT"/dist/*/; do
 done
 node --test "$ROOT/tests/*.test.ts"
 deno test -A --no-check "$ROOT/tests/deno/integration.test.ts"
+deno test -A --no-check "$ROOT/tests/deno/codex.test.ts"

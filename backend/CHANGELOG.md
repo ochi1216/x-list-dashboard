@@ -1,5 +1,13 @@
 # CHANGELOG(backend)
 
+## v1.7.0 (2026-12-13) 要約・採点を PC の Codex へ回す受け口(M1。既定は今までどおり Gemini)
+- 目的: Gemini の前払い切れで止まらないよう、要約・採点を PC の Codex CLI(定額)へ回せるようにする(設計 v1.1・M0 実測 12/13)。読み下し・要点・画像の要約は Gemini のまま。
+- DB(加算・x_tick の置換): マイグレーション `20261213_011_codex_jobs.sql`。x_posts に仮押さえ(`llm_lease_until`/`llm_lease_owner`)と Codex 専用の失敗回数・手放した時刻(`codex_sum_*`/`codex_score_*`)。記録の表 `llm_jobs`(llm_usage には入れない=費用ガード・警報・週次は Gemini だけを数える)。判定 `gemini_ok()` と、それを使うビュー `x_posts_gemini_sum`/`x_posts_gemini_score`、仮押さえ `llm_claim()`。設定 `llm_backend_x`(既定 gemini)・`llm_grace_minutes`(60)・`codex_score_batch`(10)・`codex_sum_batch`(1)・`codex_lease_minutes`(20)。Vault に `xd_pipeline_secret_pc`。x_tick は要約・採点の起動条件に `gemini_ok` を足す(gemini なら 006 と同じ)。
+- 新関数 `x-llm-jobs`(PC 専用の秘密だけ。claim / submit / release / report / status)。問題文・答えの検査(ID の完全一致・本番と同じ上限・秘密の形の文字列)・書き戻し(自分の仮押さえが有効で未処理の投稿だけ)はサーバー側。Codex で2回失敗した投稿は手放して Gemini へ(共通の失敗回数は増やさない)。
+- 変更: summarize-x-post・score-x-posts は定期の対象をビューから読む(手動の post_url 指定は今までどおり)。採点の前処理(重複の鍵・先行投稿の判定)を `_shared/scoring.ts` へ、要約の文面と分類を `_shared/summary_prompt.ts` へ移した(文面は一字一句同じ・x-llm-jobs と共用)。認証に呼び出し元 `pc`(x-llm-jobs でだけ照合)。admin-api に新しい設定キー(`llm_backend_x` はパスフレーズの再入力が必要)。build.sh はソースの `../_shared/<名前>.ts` と共通部品どうしの import を配備物で `./_<名前>.ts` に書き換える。
+- テスト: 単体 268件(新規: codex_jobs 13件・auth 1件)、結合 64手順(既存)+ 10手順(新規 codex.test.ts)がすべて合格(Windows・Node 24・Deno 2.9)。SQL 試験(tests/sql)に 011 の項目を足したが、この PC に Postgres が無いため**未実行**。
+- 本番への反映は未実施(手順は RUNBOOK「追加: Codex 移管の受け口(v1.7.0)」)。反映しても `llm_backend_x='gemini'` のあいだは動きが変わらない。
+
 ## v1.6.0 (2026-11-05) 流すの一括既読・保留から流すへ移す
 - DB(追加のみ): `bulk_read_skim(p_dry, p_include_high)` / `bulk_unread_skim(p_at)`(未読の流すを一括既読。既定は点数4以上=枠超え分を除く。15分以内なら取り消し)、`bulk_hold_to_skim(p_dry, p_scores)` / `bulk_undo_hold_to_skim(p_at)`(未読の保留のうち点数1・2を流すへ移す。点数の指定は必須・手動降格は動かさない・tier_initialは変えない・tier_assigned_atを現在時刻にして72時間の自動既読に直ちに掛からない)。マイグレーション 20261105_010_bulk_skim.sql。
 - UI(index_beta.html): 今日タブに「✅ 流すを一括既読にする」、保留の一覧に「🌊 点数1・2を流すへ移す」。件数を確認してから実行し、取り消し帯を出す。

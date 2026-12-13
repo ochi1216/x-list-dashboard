@@ -1,0 +1,323 @@
+// x-llm-jobs (verify_jwt=true で配備)。PC の Codex ワーカー専用の受け口(設計 v1.1 / M1)。
+// PC は問題文を受け取り(claim)、Codex に渡し、出力をそのまま返す(submit)だけ。問題文・検査・書き戻しはここで行う。
+//   claim   : 投稿を仮押さえし、ランダムな ID つきの問題文を返す(投稿 ID・本文以外の列は渡さない)
+//   submit  : Codex の出力を検査し、自分の仮押さえが有効な投稿だけに書き戻す
+//   release : ワーカーの終了時に、残った仮押さえを手放して Gemini に渡す
+//   report  : Codex の停止・枠超え・予備への切り替えを ops_event に記録する(ntfy は notify_ops が送る)
+//   status  : 今の設定(経路・まとめの件数)を返す
+// 認証は PC 専用の秘密(xd_pipeline_secret_pc)だけ。秘密の無い呼び出しは pipeline_auth_mode に関係なく 401。
+import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import { createClient } from "jsr:@supabase/supabase-js@2";
+import { checkPipelineAuth } from "./_auth.ts";
+import { classifyForScoring, findEarlierDuplicate, PROMPT_VERSION, saveDupKey } from "./_scoring.ts";
+import { createBudget, jsonResponse } from "./_util.ts";
+import {
+  buildScoreJobPrompt, buildSumJobPrompt, checkScoreItem, checkSumItem, clampBatch, codexModelLabel,
+  CODEX_SCORE_BATCH_PROMPT_VERSION, CODEX_SCORE_PROMPT_VERSION, CODEX_SUM_BATCH_PROMPT_VERSION, CODEX_SUM_PROMPT_VERSION,
+  matchItems, MAX_ATTEMPTS_CODEX, metricNum, newRids, parseCodexText, planScoreJobs, planSumJobs, REPORT_KINDS,
+  sumRoute, validWorkerId,
+} from "./_codex_jobs.ts";
+
+const FN = "x-llm-jobs";
+const TIME_BUDGET_MS = 80_000; // claim の前処理(重複の判定)と submit の書き戻しに着手してよい期限
+const MAX_JOBS = 8;
+const MAX_CLAIM_POSTS = 80;
+const CFG_KEYS = [
+  "kill_switch", "llm_backend_x", "score_enabled", "interest_profile", "cap_opinion",
+  "codex_score_batch", "codex_sum_batch", "codex_lease_minutes", "llm_grace_minutes",
+];
+
+type Task = "sum" | "score";
+// deno-lint-ignore no-explicit-any
+type Db = any;
+
+function cfgMap(rows: { key: string; value: unknown }[] | null): Map<string, unknown> {
+  const m = new Map<string, unknown>();
+  for (const r of rows ?? []) m.set(r.key, r.value);
+  return m;
+}
+
+function sanitizeDetail(v: unknown, max = 200): string {
+  return String(v ?? "")
+    .replace(/AIza[0-9A-Za-z_\-]{10,}/g, "[redacted]")
+    .replace(/\bsk-[A-Za-z0-9_\-]{10,}/g, "[redacted]")
+    .replace(/eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-.]+/g, "[redacted]")
+    .replace(/[\r\n\t]+/g, " ")
+    .slice(0, max);
+}
+
+Deno.serve(async (req: Request) => {
+  const supabase: Db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+
+  const auth = await checkPipelineAuth(req, { db: supabase, mode: "enforce", allow: ["pc"], fn: FN });
+  if (!auth.ok) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+
+  let body: Record<string, unknown>;
+  try {
+    const b = await req.json();
+    body = b && typeof b === "object" && !Array.isArray(b) ? b : {};
+  } catch {
+    body = {};
+  }
+  const action = body.action;
+
+  try {
+    const { data: cfgRows, error: cfgError } = await supabase.from("tuning_config").select("key,value").in("key", CFG_KEYS);
+    if (cfgError) return jsonResponse({ ok: false, error: "config_unavailable" }, 500);
+    const cfg = cfgMap(cfgRows);
+    const backend = typeof cfg.get("llm_backend_x") === "string" ? String(cfg.get("llm_backend_x")) : "gemini";
+    const killSwitch = cfg.get("kill_switch") === true;
+    const scoreEnabled = cfg.get("score_enabled") !== false;
+    const prof = (cfg.get("interest_profile") ?? {}) as Record<string, unknown>;
+    const profileText = typeof prof.text === "string" ? prof.text.trim() : "";
+    const profileVersion = typeof prof.version === "number" ? prof.version : null;
+    const capOpinion = cfg.get("cap_opinion") === true;
+    const scoreBatch = clampBatch(cfg.get("codex_score_batch"), 10);
+    const sumBatch = clampBatch(cfg.get("codex_sum_batch"), 1);
+    const leaseMinutes = Math.max(5, Math.min(60, Math.round(Number(cfg.get("codex_lease_minutes") ?? 20)) || 20));
+
+    if (action === "status") {
+      return jsonResponse({
+        ok: true, backend, kill_switch: killSwitch, score_enabled: scoreEnabled, has_profile: !!profileText,
+        score_batch: scoreBatch, sum_batch: sumBatch, lease_minutes: leaseMinutes,
+        grace_minutes: Number(cfg.get("llm_grace_minutes") ?? 60),
+      });
+    }
+
+    const worker = body.worker;
+    if (!validWorkerId(worker)) return jsonResponse({ ok: false, error: "bad_worker" }, 400);
+
+    // ---------- report ----------
+    if (action === "report") {
+      const kind = typeof body.kind === "string" ? body.kind : "";
+      const msg = REPORT_KINDS[kind];
+      if (!msg) return jsonResponse({ ok: false, error: "bad_kind" }, 400);
+      await supabase.rpc("ops_event", {
+        p_level: "warn", p_kind: kind, p_message: msg,
+        p_data: { detail: sanitizeDetail(body.detail), worker }, p_dedupe_minutes: 360,
+      });
+      return jsonResponse({ ok: true });
+    }
+
+    // ---------- release ----------
+    if (action === "release") {
+      const out = await releaseOwner(supabase, worker);
+      return jsonResponse({ ok: true, ...out });
+    }
+
+    // ---------- claim ----------
+    if (action === "claim") {
+      const task = body.task;
+      if (task !== "sum" && task !== "score") return jsonResponse({ ok: false, error: "bad_task" }, 400);
+      if (killSwitch) return jsonResponse({ ok: true, jobs: [], reason: "kill_switch" });
+      if (backend !== "codex_first" && backend !== "codex_only") return jsonResponse({ ok: true, jobs: [], reason: "backend_gemini" });
+      if (task === "score" && !scoreEnabled) return jsonResponse({ ok: true, jobs: [], reason: "score_disabled" });
+      if (task === "score" && !profileText) return jsonResponse({ ok: true, jobs: [], reason: "no_profile" });
+
+      const maxJobs = Math.max(1, Math.min(MAX_JOBS, Math.round(Number(body.max_jobs ?? 4)) || 4));
+      const batch = task === "score" ? scoreBatch : sumBatch;
+      const budget = createBudget(TIME_BUDGET_MS);
+
+      // 古い open の記録(仮押さえ切れから1時間)を片付ける
+      await supabase.from("llm_jobs").update({ status: "released", error: "lease_expired" })
+        .eq("status", "open").lt("lease_until", new Date(Date.now() - 3600_000).toISOString());
+
+      const lk = await supabase.rpc("llm_claim", {
+        p_task: task, p_owner: worker, p_limit: Math.min(MAX_CLAIM_POSTS, batch * maxJobs), p_lease_minutes: leaseMinutes,
+      });
+      if (lk.error) return jsonResponse({ ok: false, error: "claim_failed" }, 500);
+      const ids = ((lk.data ?? []) as { id: number }[]).map((r) => Number(r.id)).filter((n) => Number.isFinite(n));
+      if (ids.length === 0) return jsonResponse({ ok: true, jobs: [], reason: "empty" });
+
+      const cols = task === "score"
+        ? "id,post_url,author_handle,content,summary,image_urls,posted_at,fetched_at,dup_key"
+        : "id,post_url,author_handle,author_name,content,image_urls";
+      const { data: rows, error: rowsErr } = await supabase.from("x_posts").select(cols).in("id", ids);
+      if (rowsErr) {
+        await unlease(supabase, worker, ids);
+        return jsonResponse({ ok: false, error: "read_failed" }, 500);
+      }
+      // deno-lint-ignore no-explicit-any
+      const posts = (rows ?? []) as any[];
+
+      const toGemini: number[] = []; // Codex に回さない(Gemini 側が処理する)
+      const leftover: number[] = []; // 時間切れで手を付けなかった(仮押さえだけ外す)
+      // deno-lint-ignore no-explicit-any
+      const forCodex: any[] = [];
+      if (task === "score") {
+        for (const p of posts) {
+          if (budget.expired()) { leftover.push(p.id); continue; }
+          const k = await saveDupKey(supabase, p);
+          const dup = await findEarlierDuplicate(supabase, p, k);
+          // 重複・本文なし・短文はルールで決まる(LLM を使わない)。score-x-posts に任せる
+          if (classifyForScoring(p, dup) === "llm") forCodex.push(p); else toGemini.push(p.id);
+        }
+      } else {
+        for (const p of posts) {
+          if (sumRoute(p) === "gemini") toGemini.push(p.id); else forCodex.push(p);
+        }
+      }
+      if (toGemini.length) await releaseIds(supabase, worker, task, toGemini);
+      if (leftover.length) await unlease(supabase, worker, leftover);
+
+      const groups = task === "score" ? planScoreJobs(forCodex, batch) : planSumJobs(forCodex, batch);
+      const leaseUntil = new Date(Date.now() + leaseMinutes * 60_000).toISOString();
+      const jobs: { job_id: string; task: Task; n: number; prompt: string }[] = [];
+      for (const g of groups) {
+        const rids = newRids(g.length);
+        const prompt = task === "score" ? buildScoreJobPrompt(profileText, g, rids) : buildSumJobPrompt(g, rids);
+        const promptVersion = task === "score"
+          ? (g.length > 1 ? CODEX_SCORE_BATCH_PROMPT_VERSION : CODEX_SCORE_PROMPT_VERSION)
+          : (g.length > 1 ? CODEX_SUM_BATCH_PROMPT_VERSION : CODEX_SUM_PROMPT_VERSION);
+        const jobId = crypto.randomUUID();
+        const { error } = await supabase.from("llm_jobs").insert({
+          job_id: jobId, task, worker, lease_until: leaseUntil, status: "open", prompt_version: promptVersion,
+          items: g.map((p, i) => ({ rid: rids[i], post_id: p.id })),
+        });
+        if (error) {
+          await unlease(supabase, worker, g.map((p) => p.id));
+          continue;
+        }
+        jobs.push({ job_id: jobId, task, n: g.length, prompt });
+      }
+      return jsonResponse({ ok: true, jobs, to_gemini: toGemini.length, deferred: leftover.length, lease_until: leaseUntil });
+    }
+
+    // ---------- submit ----------
+    if (action === "submit") {
+      const jobId = typeof body.job_id === "string" ? body.job_id : "";
+      const { data: jobRows } = await supabase.from("llm_jobs").select("job_id,task,worker,status,items,prompt_version")
+        .eq("job_id", jobId).eq("worker", worker).eq("status", "open").limit(1);
+      const job = (jobRows ?? [])[0] as
+        | { job_id: string; task: Task; items: { rid: string; post_id: number }[]; prompt_version: string | null }
+        | undefined;
+      if (!job) return jsonResponse({ ok: false, error: "job_not_found" }, 404);
+      const task = job.task;
+      const items = Array.isArray(job.items) ? job.items : [];
+      const metrics = {
+        model: codexModelLabel(body.model).slice(6),
+        sec: metricNum(body.sec, 3600),
+        tokens_in: metricNum(body.tokens_in, 1e7),
+        tokens_out: metricNum(body.tokens_out, 1e7),
+        tokens_cached: metricNum(body.tokens_cached, 1e7),
+        submitted_at: new Date().toISOString(),
+      };
+      const postIds = items.map((it) => it.post_id);
+
+      const failAll = async (status: "failed" | "rejected", why: string) => {
+        const n = await countFailure(supabase, worker, task, postIds);
+        await supabase.from("llm_jobs").update({ ...metrics, status, ok_count: 0, fail_count: items.length, error: why })
+          .eq("job_id", job.job_id);
+        return jsonResponse({ ok: true, written: 0, failed: items.length, stale: 0, to_gemini: n, status, reason: why });
+      };
+      if (body.ok !== true) return await failAll("failed", sanitizeDetail(body.error, 120) || "worker_error");
+
+      const parsed = parseCodexText(body.text);
+      if (parsed === null) return await failAll("rejected", "json");
+      const matched = matchItems(parsed, items.map((it) => it.rid));
+      if (!matched) return await failAll("rejected", "id_mismatch");
+
+      const cols = task === "score"
+        ? "id,post_url,content,summary,image_urls,score_attempts,score_state,llm_lease_owner,llm_lease_until"
+        : "id,post_url,gist,llm_lease_owner,llm_lease_until";
+      const { data: rows, error: rowsErr } = await supabase.from("x_posts").select(cols).in("id", postIds);
+      if (rowsErr) return jsonResponse({ ok: false, error: "read_failed" }, 500);
+      // deno-lint-ignore no-explicit-any
+      const byId = new Map<number, any>(((rows ?? []) as any[]).map((r) => [Number(r.id), r]));
+
+      const label = codexModelLabel(body.model);
+      const budget = createBudget(TIME_BUDGET_MS);
+      let written = 0, stale = 0;
+      const bad: number[] = [];
+      for (const it of items) {
+        const p = byId.get(it.post_id);
+        const nowIso = new Date().toISOString();
+        if (!p || p.llm_lease_owner !== worker || !p.llm_lease_until || Date.parse(p.llm_lease_until) <= Date.now()
+          || (task === "score" ? p.score_state !== null : p.gist !== null) || budget.expired()) {
+          stale++;
+          continue;
+        }
+        if (task === "score") {
+          const r = checkScoreItem(matched.get(it.rid), p, capOpinion);
+          if (!r) { bad.push(p.id); continue; }
+          const { data: up, error } = await supabase.from("x_posts").update({
+            score: r.score, score_raw: r.raw, score_kind: r.kind, score_reason: r.reason, cap_reason: r.capReason,
+            interest: r.interest, score_state: "scored", scored_model: label, scored_at: nowIso,
+            profile_version: profileVersion, score_attempts: (p.score_attempts ?? 0) + 1,
+            llm_lease_until: null, llm_lease_owner: null,
+          }).eq("id", p.id).is("score_state", null).eq("llm_lease_owner", worker).gt("llm_lease_until", nowIso).select("id");
+          if (error || !up || up.length === 0) { stale++; continue; }
+          written++;
+          await supabase.from("score_runs").insert({
+            post_url: p.post_url, purpose: "score", attempt: 1, model: label, profile_version: profileVersion,
+            prompt_version: `${PROMPT_VERSION}/${job.prompt_version ?? CODEX_SCORE_PROMPT_VERSION}`, score_raw: r.raw,
+            kind: r.kind, interest: r.interest, reason: r.reason, evidence: r.evidence, usage_id: null,
+          });
+        } else {
+          const r = checkSumItem(matched.get(it.rid));
+          if (!r) { bad.push(p.id); continue; }
+          const { data: up, error } = await supabase.from("x_posts").update({
+            gist: r.gist, summary: r.summary, summarized_at: nowIso, llm_lease_until: null, llm_lease_owner: null,
+          }).eq("id", p.id).is("gist", null).eq("llm_lease_owner", worker).gt("llm_lease_until", nowIso).select("id");
+          if (error || !up || up.length === 0) { stale++; continue; }
+          written++;
+        }
+      }
+      const toGemini = bad.length ? await countFailure(supabase, worker, task, bad) : 0;
+      const status = written === items.length ? "done" : written > 0 ? "partial" : "failed";
+      await supabase.from("llm_jobs").update({
+        ...metrics, status, ok_count: written, fail_count: items.length - written,
+        error: bad.length || stale ? `bad=${bad.length} stale=${stale}` : null,
+      }).eq("job_id", job.job_id);
+      return jsonResponse({ ok: true, written, failed: bad.length, stale, to_gemini: toGemini, status });
+    }
+
+    return jsonResponse({ ok: false, error: "bad_action" }, 400);
+  } catch (e) {
+    console.error(`${FN} failed:`, sanitizeDetail((e as Error)?.message));
+    return jsonResponse({ ok: false, error: "internal" }, 500);
+  }
+});
+
+const releasedCol = (task: Task) => (task === "sum" ? "codex_sum_released_at" : "codex_score_released_at");
+const attemptsCol = (task: Task) => (task === "sum" ? "codex_sum_attempts" : "codex_score_attempts");
+
+// 手放す(Gemini がすぐ拾えるようにする)。自分の仮押さえだけ。
+async function releaseIds(db: Db, worker: string, task: Task, ids: number[]): Promise<void> {
+  if (!ids.length) return;
+  await db.from("x_posts").update({ [releasedCol(task)]: new Date().toISOString(), llm_lease_until: null, llm_lease_owner: null })
+    .in("id", ids).eq("llm_lease_owner", worker);
+}
+
+// 仮押さえだけ外す(次の claim でまた Codex が拾える)。
+async function unlease(db: Db, worker: string, ids: number[]): Promise<void> {
+  if (!ids.length) return;
+  await db.from("x_posts").update({ llm_lease_until: null, llm_lease_owner: null }).in("id", ids).eq("llm_lease_owner", worker);
+}
+
+// Codex の失敗を1回数える。2回目なら手放して Gemini に渡す。共通の失敗回数(summary_attempts/score_attempts)は増やさない。
+// 戻り値: Gemini に渡した件数
+async function countFailure(db: Db, worker: string, task: Task, ids: number[]): Promise<number> {
+  if (!ids.length) return 0;
+  const col = attemptsCol(task);
+  const { data } = await db.from("x_posts").select(`id,${col}`).in("id", ids).eq("llm_lease_owner", worker);
+  let handed = 0;
+  for (const r of (data ?? []) as Record<string, number>[]) {
+    const n = (Number(r[col]) || 0) + 1;
+    const patch: Record<string, unknown> = { [col]: n, llm_lease_until: null, llm_lease_owner: null };
+    if (n >= MAX_ATTEMPTS_CODEX) { patch[releasedCol(task)] = new Date().toISOString(); handed++; }
+    await db.from("x_posts").update(patch).eq("id", r.id).eq("llm_lease_owner", worker);
+  }
+  return handed;
+}
+
+// ワーカーの終了時: 残った仮押さえをすべて手放す。要約の段階(gist が空)と採点の段階で、手放す列を分ける。
+async function releaseOwner(db: Db, worker: string): Promise<{ released_sum: number; released_score: number }> {
+  const now = new Date().toISOString();
+  const a = await db.from("x_posts").update({ codex_sum_released_at: now, llm_lease_until: null, llm_lease_owner: null })
+    .eq("llm_lease_owner", worker).is("gist", null).select("id");
+  const b = await db.from("x_posts").update({ codex_score_released_at: now, llm_lease_until: null, llm_lease_owner: null })
+    .eq("llm_lease_owner", worker).not("gist", "is", null).select("id");
+  await db.from("llm_jobs").update({ status: "released", error: "worker_released" }).eq("worker", worker).eq("status", "open");
+  return { released_sum: (a.data ?? []).length, released_score: (b.data ?? []).length };
+}

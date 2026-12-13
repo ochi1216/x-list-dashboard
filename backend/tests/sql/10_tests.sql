@@ -476,6 +476,76 @@ begin
   delete from vault.secrets where name = 'xd_ntfy_topic';
 end $$;
 
+-- ============ 011: Codex への移管(gemini_ok・llm_claim・x_tick・権限) ============
+do $$
+declare ids bigint[]; n int; c text;
+begin
+  perform pg_temp.reset_state();
+  -- gemini(既定): 常に true
+  delete from public.tuning_config where key = 'llm_backend_x';
+  perform pg_temp.chk('011 既定(設定なし)は gemini_ok=true(仮押さえ中でも)',
+    public.gemini_ok(now(), now() + interval '10 minutes', null));
+  insert into public.tuning_config(key, value) values ('llm_backend_x', '"gemini"') on conflict (key) do update set value = excluded.value;
+  perform pg_temp.chk('011 gemini は gemini_ok=true', public.gemini_ok(now(), null, null));
+  -- codex_first
+  update public.tuning_config set value = '"codex_first"' where key = 'llm_backend_x';
+  update public.tuning_config set value = '60' where key = 'llm_grace_minutes';
+  perform pg_temp.chk('011 codex_first: 待ちの時間内は false', not public.gemini_ok(now() - interval '10 minutes', null, null));
+  perform pg_temp.chk('011 codex_first: 待ちを過ぎたら true', public.gemini_ok(now() - interval '61 minutes', null, null));
+  perform pg_temp.chk('011 codex_first: 手放したら待ちの時間内でも true', public.gemini_ok(now(), null, now()));
+  perform pg_temp.chk('011 codex_first: 仮押さえ中は待ちを過ぎても false', not public.gemini_ok(now() - interval '2 hours', now() + interval '5 minutes', null));
+  perform pg_temp.chk('011 codex_first: 仮押さえが切れていれば true(待ちを過ぎている)', public.gemini_ok(now() - interval '2 hours', now() - interval '1 minute', null));
+  -- codex_only
+  update public.tuning_config set value = '"codex_only"' where key = 'llm_backend_x';
+  perform pg_temp.chk('011 codex_only: 待ちを過ぎても false', not public.gemini_ok(now() - interval '5 hours', null, null));
+  perform pg_temp.chk('011 codex_only: 手放したものは true', public.gemini_ok(now() - interval '5 hours', null, now()));
+
+  -- llm_claim(要約): 新しい順に押さえる。別の持ち主は押さえられない。待ちを過ぎたものは codex_first では押さえない
+  update public.tuning_config set value = '"codex_first"' where key = 'llm_backend_x';
+  insert into public.x_posts(post_url, author_handle, content, fetched_at) values
+    ('c1', 'a', 'x', now() - interval '5 minutes'), ('c2', 'a', 'x', now() - interval '6 minutes'), ('c3', 'a', 'x', now() - interval '2 hours');
+  select array_agg(id) into ids from public.llm_claim('sum', 'pc-w1', 10, 20);
+  perform pg_temp.chk('011 llm_claim(sum) は待ちの時間内の2件', cardinality(ids) = 2, ids::text);
+  perform pg_temp.chk('011 llm_claim は持ち主と期限を付ける', (select count(*) from public.x_posts where llm_lease_owner = 'pc-w1' and llm_lease_until > now() + interval '19 minutes') = 2);
+  select count(*) into n from public.llm_claim('sum', 'pc-w2', 10, 20);
+  perform pg_temp.chk('011 押さえ済みは別の持ち主が押さえられない', n = 0, n::text);
+
+  -- x_tick: codex_first で、要約の対象が押さえ済み・待ちを過ぎたもの(c3)だけなら、c3 があるので起こす
+  truncate net._log;
+  perform public.x_tick();
+  perform pg_temp.chk('011 x_tick: 待ちを過ぎた投稿があれば要約を起こす', pg_temp.called() like '%summarize-x-post%', pg_temp.called());
+  delete from public.x_posts where post_url = 'c3';
+  truncate net._log;
+  perform public.x_tick();
+  perform pg_temp.chk('011 x_tick: 押さえ済み・待ちの時間内だけなら要約を起こさない', pg_temp.called() not like '%summarize-x-post%', pg_temp.called());
+  update public.x_posts set codex_sum_released_at = now(), llm_lease_until = null, llm_lease_owner = null where post_url = 'c1';
+  truncate net._log;
+  perform public.x_tick();
+  perform pg_temp.chk('011 x_tick: 手放したら要約を起こす', pg_temp.called() like '%summarize-x-post%', pg_temp.called());
+  -- gemini に戻すと 006 と同じ(押さえ済みでも起こす)
+  update public.tuning_config set value = '"gemini"' where key = 'llm_backend_x';
+  update public.x_posts set codex_sum_released_at = null, llm_lease_until = now() + interval '10 minutes', llm_lease_owner = 'pc-w1';
+  truncate net._log;
+  perform public.x_tick();
+  perform pg_temp.chk('011 x_tick: gemini では仮押さえに関係なく起こす', pg_temp.called() like '%summarize-x-post%', pg_temp.called());
+  select count(*) into n from public.llm_claim('sum', 'pc-w3', 10, 20);
+  perform pg_temp.chk('011 llm_claim: gemini では何も押さえない', n = 0, n::text);
+
+  -- ビュー: gemini では x_posts と同じ件数
+  perform pg_temp.chk('011 ビュー(sum)は gemini で x_posts と同じ件数', (select count(*) from public.x_posts_gemini_sum) = (select count(*) from public.x_posts));
+
+  -- 権限
+  perform pg_temp.chk('011 anon は llm_jobs・ビューを読めない',
+    not has_table_privilege('anon', 'public.llm_jobs', 'select') and not has_table_privilege('anon', 'public.x_posts_gemini_sum', 'select')
+    and not has_table_privilege('anon', 'public.x_posts_gemini_score', 'select'));
+  perform pg_temp.chk('011 anon は llm_claim を実行できない', not has_function_privilege('anon', 'public.llm_claim(text,text,int,int)', 'execute'));
+  perform pg_temp.chk('011 anon は新しい列を読めない', not has_column_privilege('anon', 'public.x_posts', 'llm_lease_owner', 'select'));
+  perform pg_temp.chk('011 PC の秘密が作られている(64文字)', length(public.get_secret('xd_pipeline_secret_pc')) = 64);
+  perform pg_temp.chk('011 設定の初期値は gemini 以外を入れない(既にあれば変えない)',
+    (select count(*) from public.tuning_config where key in ('llm_grace_minutes', 'codex_score_batch', 'codex_sum_batch', 'codex_lease_minutes')) = 4);
+  update public.tuning_config set value = '"gemini"' where key = 'llm_backend_x';
+end $$;
+
 -- ============ 結果 ============
 \o
 select n, case when ok then 'PASS' else 'FAIL' end as result, name, case when ok then null else detail end as detail from _res order by n;

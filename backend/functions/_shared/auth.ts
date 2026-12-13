@@ -1,7 +1,7 @@
 // パイプライン認証(契約: backend/docs/CONTRACT.md「認証」)。外部依存なし。
 // ヘッダ x-pipeline-secret を Vault の秘密と定数時間比較する。
 
-export type PipelineCaller = "cron" | "win" | "none";
+export type PipelineCaller = "cron" | "win" | "pc" | "none";
 export interface AuthDb {
   rpc(name: string, args?: Record<string, unknown>): Promise<{ data: unknown; error: { message: string } | null }>;
 }
@@ -9,6 +9,7 @@ export interface AuthOptions {
   db: AuthDb;
   mode: string; // "log" | "enforce"
   // 許可する呼び出し元。"none"(秘密なし)は mode=log のときだけ、allow に "none" を含む関数で許可される。
+  // "pc"(PC の Codex ワーカー)の秘密は、allow に "pc" を含む関数(x-llm-jobs)でだけ照合する。
   allow: PipelineCaller[];
   fn?: string; // ops_event のメッセージ用
   now?: () => number;
@@ -20,7 +21,7 @@ export interface AuthResult {
 }
 
 const SECRET_TTL_MS = 60_000;
-const SECRET_NAMES = { cron: "xd_pipeline_secret_cron", win: "xd_pipeline_secret_win" } as const;
+const SECRET_NAMES = { cron: "xd_pipeline_secret_cron", win: "xd_pipeline_secret_win", pc: "xd_pipeline_secret_pc" } as const;
 const secretCache = new Map<string, { at: number; value: string | null }>();
 
 export function clearAuthCache(): void {
@@ -59,17 +60,21 @@ export async function checkPipelineAuth(
 ): Promise<AuthResult> {
   const now = opts.now ?? (() => Date.now());
   const presented = req.headers.get("x-pipeline-secret") ?? "";
-  const [cronSecret, winSecret] = await Promise.all([
+  const wantPc = opts.allow.includes("pc");
+  const [cronSecret, winSecret, pcSecret] = await Promise.all([
     getSecret(opts.db, SECRET_NAMES.cron, now),
     getSecret(opts.db, SECRET_NAMES.win, now),
+    wantPc ? getSecret(opts.db, SECRET_NAMES.pc, now) : Promise.resolve(null),
   ]);
-  // 短絡せず両方を比較する。未設定の秘密・空ヘッダは一致させない。
+  // 短絡せずすべてを比較する。未設定の秘密・空ヘッダは一致させない。
   const isCron = cronSecret !== null && presented.length > 0 && timingSafeEqual(presented, cronSecret);
   const isWin = winSecret !== null && presented.length > 0 && timingSafeEqual(presented, winSecret);
+  const isPc = pcSecret !== null && presented.length > 0 && timingSafeEqual(presented, pcSecret);
 
   let caller: PipelineCaller = "none";
   if (isCron) caller = "cron";
   else if (isWin) caller = "win";
+  else if (isPc) caller = "pc";
 
   if (caller !== "none") {
     return { caller, ok: opts.allow.includes(caller), limited: false };
