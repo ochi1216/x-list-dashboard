@@ -152,7 +152,7 @@ create function pg_temp.addps(h text, k int, sc int, st text, model text, pv int
 select pg_temp.addps('rule_au', 6, 1, 'scored', 'm1', 1, now() - interval '3 days');
 select pg_temp.addps('rule_au', 6, 1, 'rule', null, null, now() - interval '1 hour');       -- 最新行が rule でも基準のモデルは m1 になる
 select pg_temp.addps('good', 12, 5, 'scored', 'm1', 1, now() - interval '2 hours');
-select pg_temp.addps('oldmodel', 12, 1, 'scored', 'm0', 1, now() - interval '5 days');       -- 別モデル -> 除外
+select pg_temp.addps('oldmodel', 12, 1, 'scored', 'codex:m0', 1, now() - interval '5 days'); -- 別系統(012 から系統で比べる) -> 除外
 select pg_temp.addps('skip_au', 12, null, 'skipped', null, null, now() - interval '3 hours'); -- 短文日本語 -> score NULL で除外
 select pg_temp.addps('few', 3, 1, 'rule', null, null, now() - interval '3 hours');
 select pg_temp.chk('B rule行を母集団に含める: rule_au n=12, exclude_candidate',
@@ -546,6 +546,37 @@ begin
     (select count(*) from public.tuning_config where key in ('llm_grace_minutes', 'codex_score_batch', 'codex_sum_batch', 'codex_lease_minutes')) = 4);
   update public.tuning_config set value = '"gemini"' where key = 'llm_backend_x';
 end $$;
+
+-- ============ 012: author_scoreboard の基準を系統で決める ============
+select pg_temp.reset_state();
+-- 期間内は gemini 系統が多い(Codex は2種類のモデル名に割れている)。最新の scored 行は codex。
+select pg_temp.addps('gem_low', 12, 1, 'scored', 'gemini-2.5-flash-lite', 1, now() - interval '5 days');
+select pg_temp.addps('gem_null', 12, 1, 'scored', null, 1, now() - interval '6 days');            -- モデル名が空 = gemini 系統
+select pg_temp.addps('cx_a', 6, 1, 'scored', 'codex:gpt-a', 1, now() - interval '2 hours');
+select pg_temp.addps('cx_a', 6, 1, 'scored', 'codex:gpt-b', 1, now() - interval '1 hour');
+select pg_temp.chk('012 score_family: codex:… は codex、それ以外と空は gemini',
+  public.score_family('codex:gpt-a') = 'codex' and public.score_family('gemini-2.5-flash-lite') = 'gemini' and public.score_family(null) = 'gemini');
+select pg_temp.chk('012 期間内でいちばん多い系統(gemini)を基準にする: 最新が codex でも gemini 行を数える',
+  (select n = 12 and verdict = 'exclude_candidate' from public.author_scoreboard(4) where author_handle = 'gem_low')
+  and (select n = 12 from public.author_scoreboard(4) where author_handle = 'gem_null'),
+  (select string_agg(author_handle || ':' || n || '/' || verdict, ',') from public.author_scoreboard(4)));
+select pg_temp.chk('012 基準でない系統(codex)は母集団外',
+  not exists (select 1 from public.author_scoreboard(4) where author_handle = 'cx_a'));
+-- codex が多数になると、モデル名が違っても1つの母集団として数える
+select pg_temp.addps('cx_a', 20, 1, 'scored', 'codex:gpt-b', 1, now() - interval '3 hours');
+select pg_temp.addps('cx_b', 6, 5, 'scored', 'codex:gpt-a', 1, now() - interval '4 hours');
+select pg_temp.chk('012 codex が多数: モデル名が割れても cx_a は 32件で exclude_candidate',
+  (select n = 32 and verdict = 'exclude_candidate' from public.author_scoreboard(4) where author_handle = 'cx_a'),
+  (select string_agg(author_handle || ':' || n || '/' || verdict, ',') from public.author_scoreboard(4)));
+select pg_temp.chk('012 codex が多数: gemini 行は母集団外',
+  not exists (select 1 from public.author_scoreboard(4) where author_handle in ('gem_low', 'gem_null')));
+-- 同じ系統でもプロファイル版が違えば外す(基準の系統の最新 scored 行の版)
+select pg_temp.addps('cx_oldpv', 12, 1, 'scored', 'codex:gpt-b', 0, now() - interval '5 hours');
+select pg_temp.chk('012 系統が同じでもプロファイル版が古ければ母集団外',
+  not exists (select 1 from public.author_scoreboard(4) where author_handle = 'cx_oldpv'));
+select pg_temp.chk('012 anon は score_family・author_scoreboard を実行できない',
+  not has_function_privilege('anon', 'public.score_family(text)', 'execute')
+  and not has_function_privilege('anon', 'public.author_scoreboard(int)', 'execute'));
 
 -- ============ 結果 ============
 \o

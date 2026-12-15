@@ -1,5 +1,13 @@
 # CHANGELOG(backend)
 
+## v1.7.2 (2026-12-15) 投稿者の集計を「採点の系統」で比べる(M3・監査 M2)
+- 目的: 採点を Codex へ移すと、`author_scoreboard` の基準(最新の scored 行のモデル名と完全一致)が切り替え直後に Codex の数日分だけになり、Codex のモデル名が替わるたびにも母集団が割れる。系統(Codex か Gemini か)で比べ、期間内でいちばん多い系統を基準にする(M3 監査 M2、越智さん承認 12/15)。
+- DB(置換・追加): マイグレーション `20261215_012_scoreboard_family.sql`。`score_family(model)`(`codex:` で始まれば codex、ほかと空は gemini)を追加。`author_scoreboard` の基準を「期間内の scored 行でいちばん多い系統(同数は新しい方)・その系統の最新の scored 行のプロファイル版」に変更。rule 行を常に含め skipped を含めないこと、戻り値の形、判定(12件未満=hold、wilson_lo>=0.6 かつ昇格0=exclude_candidate)は 006 と同じ。権限も同じ(service_role のみ)。weekly_report は変更なし。
+- Gemini の中でモデル名が替わった場合も、012 からは同じ母集団として数える(006 は分けていた)。
+- `threshold_version` は上げない(監査 M1。区分の線は 4 のまま。採点者の違いは `scored_model` で分かる)。
+- テスト: SQL 試験(tests/sql)に 012 の6項目を足し、B の「別モデル」を「別系統」に直した。この PC に Postgres が無いため**未実行**。代わりに本番で、元に戻す形の試し流しを2回行った。(1) 今のデータでは、新旧の結果が完全に同じだった(1,621人・除外候補44人)。(2) Codex の行を少数(12件)入れても母集団外になり、多数(15,000件・モデル名2種)入れると1つの母集団になり、Gemini の行が外れた。
+- 本番反映: 2026-12-15 15:00 ごろ適用済み。適用後の結果は 1,621人・44人で、anon は実行できない。確認のときに `weekly_report()` を直接呼んだため、12/7 の週の週次レポートが 12/15 15:03 に今のデータで作り直された(警告・通知は無し)。
+
 ## v1.7.1 (2026-12-13) 要約を書き終えたあとに「前回取得分」の見出しを作り直す(M2・監査 M5)
 - 目的: 取得の手順7(generate-digest-summary の last_run)は要約が付く前に見出しを作る。Codex の経路では要約が後から付くため、見出しが本文の先頭80字のままになる。PC のワーカーが要約を書き終えたあとに作り直す(設計 v1.1 の M2・D2 で越智さんが決定)。
 - x-llm-jobs に `refresh_digest` を追加。最新の取得(fetch_runs)に新着があり、その取得分の投稿の要約(summarized_at)が今の last_run の見出し(digest_summaries.generated_at)より新しいときだけ、generate-digest-summary の last_run を cron の秘密で呼び直す(判定は `_shared/codex_jobs.ts` の `digestRefreshDecision`)。kill_switch 中は呼ばない。秘密の値は応答に出さない。呼び先の失敗は `{ok:false}` で返し、ワーカーは止めない。
