@@ -5,6 +5,7 @@
 //   release : ワーカーの終了時に、残った仮押さえを手放して Gemini に渡す
 //   report  : Codex の停止・枠超え・予備への切り替えを ops_event に記録する(ntfy は notify_ops が送る)
 //   status  : 今の設定(経路・まとめの件数)を返す
+//   refresh_digest : 要約を書き終えたあとに「前回取得分」の見出しを作り直す(v1.7.1)
 // 認証は PC 専用の秘密(xd_pipeline_secret_pc)だけ。秘密の無い呼び出しは pipeline_auth_mode に関係なく 401。
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
@@ -12,7 +13,8 @@ import { checkPipelineAuth } from "./_auth.ts";
 import { classifyForScoring, findEarlierDuplicate, PROMPT_VERSION, saveDupKey } from "./_scoring.ts";
 import { createBudget, jsonResponse } from "./_util.ts";
 import {
-  buildScoreJobPrompt, buildSumJobPrompt, checkScoreItem, checkSumItem, clampBatch, codexModelLabel,
+  buildScoreJobPrompt, buildSumJobPrompt, checkScoreItem, checkSumItem, clampBatch, codexModelLabel, DIGEST_LIST_NAME,
+  digestRefreshDecision,
   CODEX_SCORE_BATCH_PROMPT_VERSION, CODEX_SCORE_PROMPT_VERSION, CODEX_SUM_BATCH_PROMPT_VERSION, CODEX_SUM_PROMPT_VERSION,
   matchItems, MAX_ATTEMPTS_CODEX, metricNum, newRids, parseCodexText, planScoreJobs, planSumJobs, REPORT_KINDS,
   sumRoute, validWorkerId,
@@ -103,6 +105,15 @@ Deno.serve(async (req: Request) => {
     if (action === "release") {
       const out = await releaseOwner(supabase, worker);
       return jsonResponse({ ok: true, ...out });
+    }
+
+    // ---------- refresh_digest(v1.7.1) ----------
+    // ワーカーが要約を書き終えたあとに呼ぶ。最新の取得分に、今の見出しより新しい要約があるときだけ、
+    // generate-digest-summary の last_run を cron の秘密で呼び直す(取得の手順7は要約が付く前に作るため)。
+    if (action === "refresh_digest") {
+      if (killSwitch) return jsonResponse({ ok: true, skipped: "kill_switch" });
+      const out = await refreshDigest(supabase);
+      return jsonResponse(out.body, out.status);
     }
 
     // ---------- claim ----------
@@ -321,4 +332,51 @@ async function releaseOwner(db: Db, worker: string): Promise<{ released_sum: num
     .eq("llm_lease_owner", worker).not("gist", "is", null).select("id");
   await db.from("llm_jobs").update({ status: "released", error: "worker_released" }).eq("worker", worker).eq("status", "open");
   return { released_sum: (a.data ?? []).length, released_score: (b.data ?? []).length };
+}
+
+// 「前回取得分」の見出しを作り直す(v1.7.1)。作り直すかは digestRefreshDecision が決める。
+// 呼び出しは cron の秘密で行う(PC の秘密は x-llm-jobs でしか通らないため)。秘密の値は応答に出さない。
+async function refreshDigest(db: Db): Promise<{ status: number; body: Record<string, unknown> }> {
+  const { data: runs, error: runErr } = await db.from("fetch_runs")
+    .select("started_at,finished_at,new_post_count").eq("list_name", DIGEST_LIST_NAME)
+    .order("finished_at", { ascending: false }).limit(1);
+  if (runErr) return { status: 500, body: { ok: false, error: "db_error" } };
+  const run = ((runs ?? [])[0] ?? null) as { started_at: string; finished_at: string; new_post_count?: unknown } | null;
+
+  let lastSummarizedAt: string | null = null;
+  if (run && run.started_at && run.finished_at) {
+    const { data: ps, error: pErr } = await db.from("x_posts").select("summarized_at")
+      .eq("list_name", DIGEST_LIST_NAME).gte("fetched_at", run.started_at).lte("fetched_at", run.finished_at)
+      .not("summarized_at", "is", null).order("summarized_at", { ascending: false }).limit(1);
+    if (pErr) return { status: 500, body: { ok: false, error: "db_error" } };
+    lastSummarizedAt = ((ps ?? [])[0]?.summarized_at ?? null) as string | null;
+  }
+  const { data: dg, error: dErr } = await db.from("digest_summaries").select("generated_at")
+    .eq("list_name", DIGEST_LIST_NAME).eq("period_type", "last_run").limit(1);
+  if (dErr) return { status: 500, body: { ok: false, error: "db_error" } };
+  const digestAt = ((dg ?? [])[0]?.generated_at ?? null) as string | null;
+
+  const decision = digestRefreshDecision({ run, lastSummarizedAt, digestAt });
+  if (decision !== "refresh") return { status: 200, body: { ok: true, skipped: decision } };
+
+  const [cron, anon] = await Promise.all([
+    db.rpc("get_secret", { p_name: "xd_pipeline_secret_cron" }),
+    db.rpc("get_secret", { p_name: "xd_anon_jwt" }),
+  ]);
+  const cronSecret = !cron.error && typeof cron.data === "string" ? cron.data : "";
+  const bearer = (!anon.error && typeof anon.data === "string" && anon.data) || Deno.env.get("SUPABASE_ANON_KEY") || "";
+  if (!cronSecret || !bearer) return { status: 500, body: { ok: false, error: "not_ready" } };
+  try {
+    const r = await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/generate-digest-summary`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${bearer}`, "x-pipeline-secret": cronSecret },
+      body: JSON.stringify({ period_type: "last_run" }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const j = await r.json().catch(() => null) as Record<string, unknown> | null;
+    const ok = r.ok && j?.ok !== false;
+    return { status: 200, body: { ok, refreshed: ok, digest_status: r.status } };
+  } catch (_e) {
+    return { status: 502, body: { ok: false, error: "digest_call_failed" } };
+  }
 }

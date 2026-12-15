@@ -144,6 +144,9 @@ export class MockSupabase {
   modelState = { current_model: "gemini-2.5-flash", candidates: ["gemini-2.5-flash", "gemini-3.5-flash", "gemini-3.1-flash"], gone_streak: 0 };
   requests: Req[] = [];
   rpcCalls: { name: string; args: Row }[] = [];
+  // 関数から別の関数(/functions/v1/<名前>)への呼び出しの記録(v1.7.1 の refresh_digest)
+  fnCalls: { name: string; secret: string; bearer: string; body: unknown }[] = [];
+  fnStatus = 200;
   serviceKey = "service-role-key-for-tests";
   server!: Deno.HttpServer;
   url = "";
@@ -168,6 +171,8 @@ export class MockSupabase {
     this.serial = {};
     this.requests = [];
     this.rpcCalls = [];
+    this.fnCalls = [];
+    this.fnStatus = 200;
     this.failRpc.clear();
     this.failTable.clear();
     this.modelState = { current_model: "gemini-2.5-flash", candidates: ["gemini-2.5-flash", "gemini-3.5-flash", "gemini-3.1-flash"], gone_streak: 0 };
@@ -183,6 +188,7 @@ export class MockSupabase {
     this.secrets.set("xd_pipeline_secret_cron", "cron-secret-aaaaaaaaaaaa");
     this.secrets.set("xd_pipeline_secret_win", "win-secret-bbbbbbbbbbbb");
     this.secrets.set("xd_pipeline_secret_pc", "pc-secret-cccccccccccc");
+    this.secrets.set("xd_anon_jwt", "anon-jwt-for-tests");
     this.secrets.set("xd_admin_token_key", "admin-token-signing-key-0123456789abcdef");
     this.secrets.set("xd_ntfy_topic", "xd-test-topic-123");
     for (const [m, enabled] of [["gemini-2.5-flash", true], ["gemini-3.5-flash", true], ["gemini-3.1-flash", false]] as const) {
@@ -247,6 +253,14 @@ export class MockSupabase {
     };
     const key = req.headers.get("apikey") ?? "";
     const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+    const fm = u.pathname.match(/^\/functions\/v1\/([a-z0-9-]+)$/);
+    if (fm && req.method === "POST") {
+      const text = await req.text();
+      const fb = text ? JSON.parse(text) : null;
+      log.body = fb;
+      this.fnCalls.push({ name: fm[1], secret: req.headers.get("x-pipeline-secret") ?? "", bearer, body: fb });
+      return done(this.fnStatus, this.fnStatus === 200 ? { ok: true } : { ok: false, error: "injected" });
+    }
     if (key !== this.serviceKey && bearer !== this.serviceKey) {
       return done(401, { message: "Invalid API key", code: "401" });
     }

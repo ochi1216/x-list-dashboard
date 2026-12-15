@@ -153,3 +153,15 @@ test("looksSecret / codexModelLabel / metricNum / validWorkerId / REPORT_KINDS",
   assert.ok(!validWorkerId("has space in it"));
   assert.deepEqual(Object.keys(REPORT_KINDS).sort(), ["codex_fallback", "codex_quota", "codex_unavailable", "codex_worker_error"]);
 });
+
+test("digestRefreshDecision: 新着のある取得で、見出しより新しい要約があるときだけ作り直す", async () => {
+  const { digestRefreshDecision } = await import("../functions/_shared/codex_jobs.ts");
+  const run = { new_post_count: 3 };
+  assert.equal(digestRefreshDecision({ run: null, lastSummarizedAt: "2026-12-13T08:00:00Z", digestAt: null }), "no_run");
+  assert.equal(digestRefreshDecision({ run: { new_post_count: 0 }, lastSummarizedAt: "2026-12-13T08:00:00Z", digestAt: null }), "no_run");
+  assert.equal(digestRefreshDecision({ run, lastSummarizedAt: null, digestAt: null }), "up_to_date");
+  assert.equal(digestRefreshDecision({ run, lastSummarizedAt: "2026-12-13T08:00:00Z", digestAt: "2026-12-13T08:00:00Z" }), "up_to_date");
+  assert.equal(digestRefreshDecision({ run, lastSummarizedAt: "2026-12-13T08:00:01Z", digestAt: "2026-12-13T08:00:00Z" }), "refresh");
+  assert.equal(digestRefreshDecision({ run, lastSummarizedAt: "2026-12-13T08:00:00Z", digestAt: null }), "refresh");
+  assert.equal(digestRefreshDecision({ run: { new_post_count: "2" }, lastSummarizedAt: "2026-12-13T08:00:00Z", digestAt: "bad" }), "refresh");
+});

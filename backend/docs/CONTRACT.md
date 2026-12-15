@@ -61,7 +61,7 @@ export async function callGemini(ctx: GeminiCtx, req: GeminiRequest): Promise<Ge
 | admin-api | true | 管理(setup/login/ラベル/区分変更/設定/レポート/費用/通知)。ブラウザからは `Authorization: Bearer <anon>`+`apikey`+`x-admin-token`。CORS(OPTIONS)対応。 |
 | model-health | true | 毎日: 現行・候補モデルの提供確認(モデル一覧+probe呼び出し)。プローブ(予行演習)もここ。cron専用。 |
 | summarize-ti-news / -headline / -lesson | true | 共通部品へ差し替え(grp="ti")。挙動は変えない。 |
-| x-llm-jobs | true | PC の Codex ワーカー専用(011)。`POST {action,worker,...}`。claim / submit / release / report / status。秘密は `xd_pipeline_secret_pc` だけ(なければ mode に関わらず 401)。下の「x-llm-jobs」。 |
+| x-llm-jobs | true | PC の Codex ワーカー専用(011)。`POST {action,worker,...}`。claim / submit / release / report / status / refresh_digest。秘密は `xd_pipeline_secret_pc` だけ(なければ mode に関わらず 401)。下の「x-llm-jobs」。 |
 
 ## x-llm-jobs(011・PC の Codex ワーカー専用)
 - `worker`: PC が実行ごとに作る ID(`[A-Za-z0-9._:-]{8,64}`)。仮押さえの持ち主になる。
@@ -70,6 +70,7 @@ export async function callGemini(ctx: GeminiCtx, req: GeminiRequest): Promise<Ge
 - `submit {job_id, ok, text, model, sec, tokens_in, tokens_out, tokens_cached}` → `{written, failed, stale, to_gemini, status}`。text は Codex の出力そのまま。まとめ投げは ID の集合が完全一致しなければ全件を捨てる。1件ずつ本番と同じ検証(採点: parseScoreResult+applyCaps / 要約: 文字・長さ)と秘密の形の検査。書き込むのは「未処理で、自分の仮押さえが有効」な投稿だけ。採点は scored_model=`codex:<モデル>`、score_runs.prompt_version=`score-v1/score-v1-codex(-b)`。失敗は codex_*_attempts を+1、2回で手放す(共通の attempts は増やさない)。
 - `release` → 自分の仮押さえを全部手放す(要約の段階は codex_sum_released_at、採点の段階は codex_score_released_at)。open の llm_jobs を released に。
 - `report {kind, detail}` → ops_event('warn')。kind は codex_unavailable / codex_quota / codex_fallback / codex_worker_error だけ(文面はサーバー側)。
+- `refresh_digest`(v1.7.1) → 最新の取得に新着があり、その取得分の要約が今の last_run の見出しより新しいときだけ、generate-digest-summary の last_run を cron の秘密で呼び直す。`{ok, refreshed, digest_status}` または `{ok:true, skipped:"no_run"|"up_to_date"|"kill_switch"}`。PC のワーカーが要約を書いた回の終わりに呼ぶ。
 
 ## 時間・制約
 Edge Function実行は約150秒が上限 → 各処理は100秒の時間予算で打ち切り、残りは次のtick(5分ごと)が拾う。二重処理は `lock_acquire`(関数名、170秒、owner=batchId)。

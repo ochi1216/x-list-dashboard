@@ -219,3 +219,24 @@ export const REPORT_KINDS: Record<string, string> = {
 export function validWorkerId(v: unknown): v is string {
   return typeof v === "string" && /^[A-Za-z0-9._:\-]{8,64}$/.test(v);
 }
+
+// ---------- 「前回取得分」の見出しの作り直し(v1.7.1 / 監査 M5) ----------
+// 取得の手順7は、要約が付く前に見出しを作る(Codex の経路では要約は後から付く)。
+// ワーカーが要約を書き終えたあとに refresh_digest を呼び、ここで作り直すかを決める。
+export const DIGEST_LIST_NAME = "FollowList-AI";
+export type DigestRefresh = "refresh" | "no_run" | "up_to_date";
+
+// run: 最新の取得(fetch_runs)。lastSummarizedAt: その取得分の投稿で、いちばん新しい要約の時刻。
+// digestAt: 今の「前回取得分」を作った時刻。今の見出しより新しい要約があるときだけ作り直す。
+export function digestRefreshDecision(a: {
+  run: { new_post_count?: unknown } | null;
+  lastSummarizedAt: string | null;
+  digestAt: string | null;
+}): DigestRefresh {
+  if (!a.run || !(Number(a.run.new_post_count) >= 1)) return "no_run";
+  const s = a.lastSummarizedAt ? Date.parse(a.lastSummarizedAt) : NaN;
+  if (!Number.isFinite(s)) return "up_to_date";
+  const d = a.digestAt ? Date.parse(a.digestAt) : NaN;
+  if (Number.isFinite(d) && s <= d) return "up_to_date";
+  return "refresh";
+}

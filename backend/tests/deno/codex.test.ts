@@ -244,6 +244,49 @@ Deno.test({ name: "x-llm-jobs", ...T }, async (t) => {
       assert(post(a.id).gist && post(b.id).gist, "両方要約");
     });
   });
+
+  await t.step("refresh_digest(v1.7.1): 最新の取得分に見出しより新しい要約があるときだけ、cron の秘密で last_run を呼び直す", async () => {
+    fresh();
+    const runStart = minsAgo(30), runEnd = minsAgo(20);
+    await withFn(env, "x-llm-jobs", {}, async (f) => {
+      // 取得の記録なし
+      let r = await f.call({ action: "refresh_digest", worker: W }, PC);
+      eq([r.status, r.json.skipped], [200, "no_run"], "取得なし");
+      // 新着0件の取得
+      supa.insert("fetch_runs", { list_name: "FollowList-AI", started_at: runStart, finished_at: runEnd, new_post_count: 0 });
+      r = await f.call({ action: "refresh_digest", worker: W }, PC);
+      eq(r.json.skipped, "no_run", "新着0件");
+      // 新着ありだが、見出しのほうが新しい
+      supa.reset(); fresh();
+      supa.insert("fetch_runs", { list_name: "FollowList-AI", started_at: runStart, finished_at: runEnd, new_post_count: 2 });
+      supa.addPost({ content: JA_LONG, fetched_at: minsAgo(25), gist: "g", summary: "s", summarized_at: minsAgo(15) });
+      supa.addPost({ content: JA_LONG, fetched_at: minsAgo(90), gist: "g", summary: "s", summarized_at: minsAgo(1) }); // 前の取得分は見ない
+      supa.insert("digest_summaries", { list_name: "FollowList-AI", period_type: "last_run", body: {}, generated_at: minsAgo(10) });
+      r = await f.call({ action: "refresh_digest", worker: W }, PC);
+      eq([r.json.skipped, supa.fnCalls.length], ["up_to_date", 0], "見出しが新しい");
+      // 見出しのあとに要約が付いた → 作り直す
+      supa.addPost({ content: JA_LONG + "2", fetched_at: minsAgo(22), gist: "g2", summary: "s2", summarized_at: minsAgo(2) });
+      r = await f.call({ action: "refresh_digest", worker: W }, PC);
+      eq([r.status, r.json.refreshed], [200, true], "作り直した");
+      eq(supa.fnCalls.length, 1, "1回呼んだ");
+      const c = supa.fnCalls[0];
+      eq([c.name, c.secret, c.bearer, (c.body as Record<string, unknown>).period_type],
+        ["generate-digest-summary", "cron-secret-aaaaaaaaaaaa", "anon-jwt-for-tests", "last_run"], "cron の秘密・anon で last_run");
+      assert(!JSON.stringify(r.json).includes("cron-secret"), "応答に秘密を出さない");
+      // 呼び先の失敗は ok:false で返す(ワーカーは止まらない)
+      supa.fnStatus = 500;
+      r = await f.call({ action: "refresh_digest", worker: W }, PC);
+      eq([r.status, r.json.ok, r.json.digest_status], [200, false, 500], "呼び先の失敗");
+      // kill_switch 中は呼ばない
+      supa.fnStatus = 200;
+      supa.setCfg("kill_switch", true);
+      const before = supa.fnCalls.length;
+      r = await f.call({ action: "refresh_digest", worker: W }, PC);
+      eq([r.json.skipped, supa.fnCalls.length], ["kill_switch", before], "kill_switch");
+      // 秘密なしは 401
+      eq((await f.call({ action: "refresh_digest", worker: W })).status, 401, "秘密なし");
+    });
+  });
 });
 
 Deno.test({ name: "teardown", ...T }, async () => {

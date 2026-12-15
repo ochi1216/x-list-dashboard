@@ -1,5 +1,12 @@
 # CHANGELOG(backend)
 
+## v1.7.1 (2026-12-13) 要約を書き終えたあとに「前回取得分」の見出しを作り直す(M2・監査 M5)
+- 目的: 取得の手順7(generate-digest-summary の last_run)は要約が付く前に見出しを作る。Codex の経路では要約が後から付くため、見出しが本文の先頭80字のままになる。PC のワーカーが要約を書き終えたあとに作り直す(設計 v1.1 の M2・D2 で越智さんが決定)。
+- x-llm-jobs に `refresh_digest` を追加。最新の取得(fetch_runs)に新着があり、その取得分の投稿の要約(summarized_at)が今の last_run の見出し(digest_summaries.generated_at)より新しいときだけ、generate-digest-summary の last_run を cron の秘密で呼び直す(判定は `_shared/codex_jobs.ts` の `digestRefreshDecision`)。kill_switch 中は呼ばない。秘密の値は応答に出さない。呼び先の失敗は `{ok:false}` で返し、ワーカーは止めない。
+- DB・設定・ほかの関数は変更なし。PC 側のワーカーは home-pc-workspace の `x-follow-list/x_codex_worker.py`(非公開)。
+- テスト: 単体(codex_jobs に1件)、結合(codex.test.ts に refresh_digest の1手順。モックに関数どうしの呼び出しの記録を足した)が合格。
+- v1.7.0 は 2026-12-13 17:30 ごろ本番へ反映済み(score-x-posts v2・summarize-x-post v9・admin-api v2・x-llm-jobs v1)。経路は gemini のまま。
+
 ## v1.7.0 (2026-12-13) 要約・採点を PC の Codex へ回す受け口(M1。既定は今までどおり Gemini)
 - 目的: Gemini の前払い切れで止まらないよう、要約・採点を PC の Codex CLI(定額)へ回せるようにする(設計 v1.1・M0 実測 12/13)。読み下し・要点・画像の要約は Gemini のまま。
 - DB(加算・x_tick の置換): マイグレーション `20261213_011_codex_jobs.sql`。x_posts に仮押さえ(`llm_lease_until`/`llm_lease_owner`)と Codex 専用の失敗回数・手放した時刻(`codex_sum_*`/`codex_score_*`)。記録の表 `llm_jobs`(llm_usage には入れない=費用ガード・警報・週次は Gemini だけを数える)。判定 `gemini_ok()` と、それを使うビュー `x_posts_gemini_sum`/`x_posts_gemini_score`、仮押さえ `llm_claim()`。設定 `llm_backend_x`(既定 gemini)・`llm_grace_minutes`(60)・`codex_score_batch`(10)・`codex_sum_batch`(1)・`codex_lease_minutes`(20)。Vault に `xd_pipeline_secret_pc`。x_tick は要約・採点の起動条件に `gemini_ok` を足す(gemini なら 006 と同じ)。
