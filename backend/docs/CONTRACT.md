@@ -85,9 +85,9 @@ Edge Function実行は約150秒が上限 → 各処理は100秒の時間予算�
 ```js
 TTS.clean(text): string                 // URL・絵文字・#・記号の除去/置換、@handle→読める表示名、「1.」→「1件目」、改行→句点、括弧内の読み飛ばし、数字・単位・通貨・日付・%の読み下し($300→300ドル、3.5%→3.5パーセント、2026/10/9→10月9日)、英略語辞書TTS.DICT(GPT→ジーピーティー等。localStorageのxdash_tts_dictで追加可)
 TTS.split(text, maxLen=80): string[]    // 文単位(。！？改行)。長文は句読点で再分割
-TTS.utterances(post): {kind:"title"|"body", text}[]   // post.speech_title/speech_body があればそれを(検査後)使い、無ければ gist/summary を clean+split。title→body の間は呼び出し側が pauseMs(400)を入れる
+TTS.utterances(post): {kind:"title"|"body", text}[]   // post.speech_title/speech_body があればそれを(検査後)使い、無ければ gist/summary を clean+split。title→body の間に待ちを足すときは呼び出し側が pauseMs を渡す(既定0)
 TTS.pickVoice(voices, quality /*"high"|"standard"*/): SpeechSynthesisVoice|null   // 姉妹pickJaVoice相当: ja-JPのうち Enhanced/Premium/Siri/Kyoko 等の高品質を優先、無ければ標準
 TTS.createPlayer(opts): { play(items, startIndex=0), pause(), resume(), stop(), setRate(r), state() }
-   // opts: { synth, Utterance, getVoice(), getRate(), pauseMs=400, onItemStart(i), onItemEnd(i), onDone(), onStall({reason,index}), setTimeoutFn, clearTimeoutFn, now }
-   // iOS対策: cancel→100ms待ってspeak、発話開始が3秒なければ1回再試行、想定時間(文字数/6.5/rate)の2倍で次へ強制移動、onerror・二重発火ガード、速度変更は今の文から再開、停止時はonStall
+   // opts: { synth, Utterance, getVoice(), getRate(), pauseMs=0, onItemStart(i), onItemEnd(i), onDone(), onStall({reason,index}), setTimeoutFn, clearTimeoutFn, now }
+   // 自然に読み終えた続きは cancel せず10ms後にspeak。最初・次へ・再開・再試行・強制移動は iOS対策で cancel→100ms待ってspeak、発話開始が3秒なければ1回再試行、想定時間(文字数/6.5/rate)の2倍で次へ強制移動、onerror・二重発火ガード、速度変更は今の文から再開、停止時はonStall
 ```

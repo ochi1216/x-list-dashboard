@@ -304,17 +304,57 @@ test("player: 順に再生し、title→bodyの間だけpauseMs(400)、最後に
   assert.deepEqual(e.ev.start, [0]);
   e.spoken[0].onend();
   assert.deepEqual(e.ev.end, [0]);
-  e.clock.advance(399 + 100);
+  e.clock.advance(399 + 10);
   assert.equal(e.spoken.length, 1, "pause中は次を話さない");
   e.clock.advance(1);
   assert.equal(e.spoken.length, 2);
   e.spoken[1].onstart(); e.spoken[1].onend();
-  e.clock.advance(100); // body→bodyはpauseなし(cancel待ちのみ)
+  e.clock.advance(10); // body→bodyはpauseなし(自然な続きの10msだけ)
   assert.equal(e.spoken.length, 3);
   e.spoken[2].onstart(); e.spoken[2].onend();
   assert.equal(e.ev.done, 1);
   assert.deepEqual(e.ev.start, [0, 1, 2]);
   assert.equal(e.player.state().status, "idle");
+});
+
+test("player: 既定では自然に読み終えたあと10msで次(cancelしない)。見出し→本文も同じ", () => {
+  const e = makeEnv({ pauseMs: undefined });
+  e.player.play(ITEMS);
+  e.clock.advance(100);
+  for (let i = 0; i < 2; i++) {
+    e.spoken[i].onstart(); e.spoken[i].onend();
+    e.clock.advance(9);
+    assert.equal(e.spoken.length, i + 1);
+    e.clock.advance(1);
+    assert.equal(e.spoken.length, i + 2);
+  }
+  assert.equal(e.log.filter((x) => x === "cancel").length, 1, "cancelは最初の1回だけ");
+});
+
+test("player: 自然な続きで声が出なければ、cancelと100ms待ち付きで再試行する", () => {
+  const e = makeEnv({ pauseMs: undefined });
+  e.player.play(ITEMS);
+  e.clock.advance(100);
+  e.spoken[0].onstart(); e.spoken[0].onend();
+  e.clock.advance(10 + 3000);
+  assert.equal(last(e.log), "cancel");
+  assert.equal(e.spoken.length, 2);
+  e.clock.advance(99);
+  assert.equal(e.spoken.length, 2);
+  e.clock.advance(1);
+  assert.equal(e.spoken.length, 3);
+  assert.equal(e.spoken[2].text, ITEMS[1].text);
+});
+
+test("player: 強制移動のあとはcancelして100ms待つ", () => {
+  const e = makeEnv({ pauseMs: undefined });
+  e.player.play([{ kind: "body", text: "あ".repeat(65) }, { kind: "body", text: "次。" }]);
+  e.clock.advance(100);
+  e.spoken[0].onstart();
+  e.clock.advance(20000 + 99);
+  assert.equal(e.spoken.length, 1);
+  e.clock.advance(1);
+  assert.equal(e.spoken.length, 2);
 });
 
 test("player: startIndexから再生、範囲外はonDone", () => {

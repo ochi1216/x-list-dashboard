@@ -322,7 +322,8 @@
   .fl-actions { padding: 10px 12px calc(14px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 8px; }
   .fl-actions .fl-row { display: flex; gap: 8px; }
   .fl-actions .btn { flex: 1; min-width: 0; min-height: 56px; font-size: 18px; padding-left: 4px; padding-right: 4px; }
-  .fl-actions .btn.skip { width: 100%; min-height: 76px; font-size: 22px; background: #2f6f5e; border-color: #2f6f5e; color: #fff; }
+  .fl-actions .btn.skip { width: 100%; min-height: 76px; font-size: 22px; background: #2f6f5e; border-color: #2f6f5e; color: #fff; flex-direction: column; gap: 2px; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  .fl-actions .btn.skip small { font-size: 13px; font-weight: 600; opacity: 0.85; }
   .fl-actions .btn[disabled] { opacity: 0.35; }
   .fl-actions .btn.wide { flex: 1.4; }
   /* 「‹ 今日」は既存の1行(更新ダイジェストの題名行)の中に置く。行の高さは右端の「▲ 閉じる」ピルと同じなので、固定ヘッダの高さは増えない */
@@ -611,7 +612,7 @@
   <div id="flPaused" hidden>⏸ 一時停止中(カードをタップで再開)</div>
   <div class="fl-actions">
     <div class="fl-fbrow"><button type="button" class="btn up" id="flUp">👍 もっと上げて</button><button type="button" class="btn down" id="flDown">👎 下げて</button></div>
-    <button type="button" class="btn skip" id="flSkip">⏭ スキップ(次へ)</button>
+    <button type="button" class="btn skip" id="flSkip">⏭ スキップ(次へ)<small>長押しで残りを既読(4点以上は残す)</small></button>
     <div class="fl-row">
       <button type="button" class="btn" id="flPrev" disabled>⏮ 前へ</button>
       <button type="button" class="btn" id="flPause">⏸ 止める</button>
@@ -620,6 +621,7 @@
   </div>
   <div class="ov-full" id="flEnd" hidden>
     <p id="flEndMsg">🌊 流し終わりました。</p>
+    <button type="button" class="btn" id="flUndoRest" hidden></button>
     <button type="button" class="btn primary big" id="flBack">今日へ戻る</button>
   </div>
 </div>
@@ -1037,10 +1039,10 @@
     opts = opts || {};
     var synth = opts.synth || (typeof speechSynthesis !== "undefined" ? speechSynthesis : null);
     var Utter = opts.Utterance || (typeof SpeechSynthesisUtterance !== "undefined" ? SpeechSynthesisUtterance : null);
-    var pauseMs = opts.pauseMs == null ? 400 : opts.pauseMs;
+    var pauseMs = opts.pauseMs == null ? 0 : opts.pauseMs; // 見出しと本文の間に足す待ち(既定は足さない)
     var setT = opts.setTimeoutFn || function (f, ms) { return setTimeout(f, ms); };
     var clearT = opts.clearTimeoutFn || function (id) { clearTimeout(id); };
-    var CANCEL_WAIT = 100, START_TIMEOUT = 3000, CPS = 6.5, MIN_FORCE = opts.minForceMs == null ? 2000 : opts.minForceMs;
+    var CANCEL_WAIT = 100, NATURAL_WAIT = 10, START_TIMEOUT = 3000, CPS = 6.5, MIN_FORCE = opts.minForceMs == null ? 2000 : opts.minForceMs;
 
     var items = [], index = 0, status = "idle", token = 0, rateOverride = null;
     var attempt = null, retried = 0, notified = -1;
@@ -1057,16 +1059,18 @@
       return r > 0 ? r : 1;
     }
 
-    function attemptSpeak() {
+    // natural: 前の文を自然に読み終えた続き。cancel が要らないので、cancel 後の待ち(iOS対策)も省く。
+    //  声が出なければ START_TIMEOUT 後の再試行が cancel と CANCEL_WAIT 付きでやり直す。
+    function attemptSpeak(natural) {
       clearTimers();
       var tok = ++token;
       attempt = { tok: tok, started: false, done: false };
-      cancelSynth();
+      if (!natural) cancelSynth();
       timers.speak = setT(function () {
         timers.speak = null;
         if (tok !== token || status !== "playing") return;
         doSpeak();
-      }, CANCEL_WAIT);
+      }, natural ? NATURAL_WAIT : CANCEL_WAIT);
     }
 
     function doSpeak() {
@@ -1124,9 +1128,10 @@
       var gap = cur && nx && cur.kind !== nx.kind ? (typeof cur.pauseMs === "number" ? cur.pauseMs : pauseMs) : 0;
       index = next;
       retried = 0;
+      var natural = why === "end";
       if (gap > 0) {
-        timers.next = setT(function () { timers.next = null; if (status === "playing") attemptSpeak(); }, gap);
-      } else attemptSpeak();
+        timers.next = setT(function () { timers.next = null; if (status === "playing") attemptSpeak(natural); }, gap);
+      } else attemptSpeak(natural);
     }
 
     function failAttempt(a, reason) {
@@ -1344,6 +1349,7 @@ async function patchIsRead(urls, markRead) {
 const LS_KEY_READ_QUEUE = "xdash_read_queue";
 const ReadQueue = (() => {
   let busy = null;
+  let held = new Set(); // 取り消せる間は送らないURL(メモリだけ。ページが閉じたら、次に開いたときに送る)
   const load = () => { try { const a = JSON.parse(localStorage.getItem(LS_KEY_READ_QUEUE) || "[]"); return Array.isArray(a) ? a.filter((x) => x && typeof x.url === "string" && x.url) : []; } catch (e) { return []; } };
   const changed = () => { try { document.dispatchEvent(new CustomEvent("xdash:readq")); } catch (e) { /* ignore */ } };
   const save = (a, quiet) => { try { localStorage.setItem(LS_KEY_READ_QUEUE, JSON.stringify(a)); } catch (e) { /* ignore */ } if (!quiet) changed(); };
@@ -1354,6 +1360,15 @@ const ReadQueue = (() => {
     save(a, quiet);
   }
   function remove(url, quiet) { const a = load(); const b = a.filter((x) => x.url !== url); if (b.length !== a.length) save(b, quiet); }
+  // まとめて積み、release() まで送らない。取り消しは dropHeld()(まだ送っていないので、サーバーとの行き違いが起きない)
+  function hold(urls, via) {
+    const a = load(), have = new Set(a.map((x) => x.url)), at = Date.now();
+    for (const url of urls) if (!have.has(url)) a.push({ url, via, at });
+    held = new Set(urls);
+    save(a, true);
+  }
+  function dropHeld() { const h = held; held = new Set(); save(load().filter((x) => !h.has(x.url))); }
+  function release() { held = new Set(); changed(); flushSoon(); }
   // 1件を送る(RPC mark_read、失敗したら従来のPATCH)。サーバーが受理したらtrue
   async function send(url, via) {
     if (await rpcMarkRead(url, via)) return true;
@@ -1373,7 +1388,7 @@ const ReadQueue = (() => {
       const skipped = new Set();
       let fails = 0;
       for (;;) {
-        const it = load().find((x) => !skipped.has(x.url));
+        const it = load().find((x) => !skipped.has(x.url) && !held.has(x.url));
         if (!it) break;
         if (await send(it.url, it.via)) remove(it.url);
         else { skipped.add(it.url); if (++fails >= 3) break; } // 圏外などで続けて失敗したら今回は打ち切る
@@ -1401,7 +1416,7 @@ const ReadQueue = (() => {
   window.addEventListener("online", flushSoon);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") flushSoon(); });
   setInterval(() => { if (load().length) flushSoon(); }, 60000);
-  return { add, remove, mark, flush, applyLocal, count: () => load().length, list: load, onLocal: null };
+  return { add, remove, mark, hold, dropHeld, release, flush, applyLocal, count: () => load().length, list: load, onLocal: null };
 })();
 
 // 聴く/流すモード用: 画面全体の再描画(render)は走らせず、ローカル状態とDBだけ更新する。
@@ -2762,11 +2777,12 @@ const K = {
 const CPS = 6.5;                       // 読み上げ文字/秒(速度1.0)
 const LISTEN_THRESHOLD = 4;            // 「上限で流すに回った」とみなす点数
 const EXTRA_SEC = 600;                 // 「+10分」
-const FLOW_MARK_MS = 2000;             // 流す: 2秒以上表示で既読
+const FLOW_MARK_MS = 2000;             // 流す: 2秒以上表示で既読(1枚の秒数が2秒より短いときは、その秒数)
 const FETCH_LATE_HOURS = 18;           // 最終取得からこれ以上で「取得遅れ」
 const SPEEDS = [0.8, 1.0, 1.2, 1.5, 1.8, 2.0];
-const FLOW_SECS = [3, 4, 5, 6, 8];
-const PAUSE_MS = () => (Number.isFinite(window.XDASH_PAUSE_MS) ? window.XDASH_PAUSE_MS : 400);
+const FLOW_SECS = [1, 2, 3, 4, 5, 6, 8], FLOW_SEC_MIN = 1;
+const FLOW_HOLD_MS = 600;              // 流す: スキップの長押しと見なす時間(YouTube の「次 ⏭」と同じ)
+const PAUSE_MS = () => (Number.isFinite(window.XDASH_PAUSE_MS) ? window.XDASH_PAUSE_MS : 0);
 const SILENT_STOP_MS = () => (Number.isFinite(window.XDASH_SILENT_STOP_MS) ? window.XDASH_SILENT_STOP_MS : 5 * 60 * 1000); // この時間以上無音で止まっていたら「停止中」を大きく出す
 
 const esc = (s) => escapeHtml(String(s == null ? "" : s));
@@ -2774,7 +2790,7 @@ const esc = (s) => escapeHtml(String(s == null ? "" : s));
 // ---------------------------------------------------------------- 設定
 function listenSpeed() { const v = parseFloat(lsGet(K.speed, "1.2")); return Number.isFinite(v) && v >= 0.5 && v <= 3 ? v : 1.2; }
 function voiceQuality() { return lsGet(K.voice, "high") === "standard" ? "standard" : "high"; }
-function flowSec() { const v = parseFloat(lsGet(K.flowSec, "4")); return Number.isFinite(v) && v >= 2 && v <= 20 ? v : 4; }
+function flowSec() { const v = parseFloat(lsGet(K.flowSec, "4")); return Number.isFinite(v) && v >= FLOW_SEC_MIN && v <= 20 ? v : 4; }
 if (lsGet(K.speed, null) === null) lsSet(K.speed, "1.2"); // 既定速度を保存
 
 // ---------------------------------------------------------------- 日(JST 02:00 起点)
@@ -3027,18 +3043,16 @@ function cardItems(p) {
   return items;
 }
 const itemsChars = (items) => items.reduce((n, it) => n + String(it.text || "").length, 0);
-// 所要時間の見積もり: 文字数÷(6.5×速度) + 文ごとの待ち100ms + 見出し→本文の間400ms(待ちは速度に依らない)
-const GAP_SENT_SEC = 0.1, GAP_KIND_SEC = 0.4;
-function itemsSec(items, speed) {
-  let gaps = 0;
-  for (let i = 0; i < items.length; i++) { gaps += GAP_SENT_SEC; if (i > 0 && items[i].kind !== items[i - 1].kind) gaps += GAP_KIND_SEC; }
-  return itemsChars(items) / (CPS * speed) + gaps;
-}
+// 所要時間の見積もり: 文字数÷(6.5×速度) + 文ごとの待ち10ms(待ちは速度に依らない)
+const GAP_SENT_SEC = 0.01;
+function itemsSec(items, speed) { return itemsChars(items) / (CPS * speed) + items.length * GAP_SENT_SEC; }
 const cardSec = (p, speed) => itemsSec(cardItems(p), speed);
 const minutesLabel = (sec) => Math.max(1, Math.round(sec / 60));
 
 // 今日の区分(降格・失効を反映した現在値)
 //  聴く: listen区分の未読(昨日からの聴き残しを含む) / 流す: 今日(02:00 JST以降)区分された未読skim / 保留: 今日の保留
+// 枠超えで流すに回った点数4以上(「+10分聴く」の対象)
+const isSkimHigh = (p) => p.listen_tier === "skim" && scoreOrNeg(p) >= LISTEN_THRESHOLD && speakable(p);
 function computeToday(now) {
   now = now || Date.now();
   const ds = dayStartMs(now);
@@ -3064,7 +3078,7 @@ function computeToday(now) {
   hold.sort(rankCmp);
   const speed = listenSpeed();
   const listenSecTotal = listen.reduce((n, p) => n + cardSec(p, speed), 0);
-  const skimHigh = skim.filter((p) => p.listen_tier === "skim" && scoreOrNeg(p) >= LISTEN_THRESHOLD && speakable(p));
+  const skimHigh = skim.filter(isSkimHigh);
   // 保留上位5件(見出し読み上げ用): 手動降格を除く・未読
   const holdTop = hold.filter((p) => p.manual_action !== "demote" && !p.is_read).slice(0, 5);
   return { dayStart: ds, dayKey: dayKey(now), listen, skim, hold, holdTop, skimHigh, silent, carry, listenSec: listenSecTotal, listenMin: listen.length ? minutesLabel(listenSecTotal) : 0 };
@@ -3964,19 +3978,22 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("pagehide", () => { if (document.body.dataset.view === "listen") interrupt("pagehide"); });
 
 // ================================================================ 流すモード
-const FL = { queue: [], idx: -1, elapsed: 0, marked: false, paused: false, timer: null, last: 0 };
+const FL = { queue: [], idx: -1, elapsed: 0, marked: false, paused: false, timer: null, last: 0, pressing: false, bulk: null };
 
 function startFlow() {
   const T = computeToday();
   if (!T.skim.length) return;
   try { if (typeof isPlaying !== "undefined" && isPlaying) { isPlaying = false; window.speechSynthesis.cancel(); updatePlayButton(); } if (autoMoveDirection !== 0) stopAutoMove(); } catch (e) { /* ignore */ }
   FL.queue = T.skim.slice();
-  FL.idx = -1; FL.paused = false;
+  FL.idx = -1; FL.paused = false; FL.pressing = false;
   updateFlButtons();
   setView("flow");
   $("flEnd").hidden = true;
   $("flSecLabel").textContent = `${flowSec()}秒`;
   flowNext();
+  flowRun();
+}
+function flowRun() {
   clearInterval(FL.timer);
   FL.last = Date.now();
   FL.timer = setInterval(flowTick, 100);
@@ -3992,6 +4009,8 @@ function flowRender() {
   $("flProg").style.width = `${Math.min(100, (FL.elapsed / (flowSec() * 1000)) * 100)}%`;
   $("flPaused").hidden = !FL.paused;
   updateFlButtons();
+  const nx = FL.queue[FL.idx + 1]; // 1秒送りでも画像が間に合うよう、次の1枚の画像を先に読む
+  if (nx && Array.isArray(nx.image_urls) && nx.image_urls[0]) new Image().src = xImageVariant(nx.image_urls[0], "small");
 }
 // 前へ(先頭では押せない)・止める/再開(状態に合わせて表示を替える)
 function updateFlButtons() {
@@ -4011,7 +4030,10 @@ function flowNext() {
 function flowEnd() {
   clearInterval(FL.timer); FL.timer = null;
   updateFlButtons();
-  $("flEndMsg").textContent = `🌊 流し終わりました(${FL.queue.length}件)。`;
+  const b = FL.bulk;
+  $("flEndMsg").textContent = b ? `🌊 残り${b.urls.length}件を既読にしました。${b.left ? `4点以上が${b.left}件残っています。` : ""}` : `🌊 流し終わりました(${FL.queue.length}件)。`;
+  $("flUndoRest").hidden = !(b && b.urls.length);
+  if (b) $("flUndoRest").textContent = `↩ まとめて既読 ${b.urls.length}件を取り消す`;
   $("flEnd").hidden = false;
 }
 function flowTick() {
@@ -4020,9 +4042,9 @@ function flowTick() {
   const dt = Math.min(500, now - FL.last);
   FL.last = now;
   const p = flowCur();
-  if (!p || FL.paused || document.body.dataset.view !== "flow") return;
+  if (!p || FL.paused || FL.pressing || document.body.dataset.view !== "flow") return; // スキップを押している間も進めない
   FL.elapsed += dt;
-  if (!FL.marked && FL.elapsed >= FLOW_MARK_MS) { FL.marked = true; if (!p.is_read) markReadQuiet(p.post_url, "flow"); }
+  if (!FL.marked && FL.elapsed >= Math.min(FLOW_MARK_MS, flowSec() * 1000)) { FL.marked = true; if (!p.is_read) markReadQuiet(p.post_url, "flow"); }
   const sec = flowSec() * 1000;
   $("flProg").style.width = `${Math.min(100, (FL.elapsed / sec) * 100)}%`;
   if (FL.elapsed >= sec) flowNext();
@@ -4036,6 +4058,49 @@ function flowSkip() {
   if (!p.is_read) { FL.marked = true; markReadQuiet(p.post_url, "flow"); }
   flowNext();
 }
+// スキップの長押し: 表示中のカードと残りを既読にして終了画面へ。点数4以上(「+10分聴く」の対象)は表示中のもの以外を残す。
+// 送信は終了画面を離れたとき(flowBulkCommit)。それまでは全部取り消せる。
+function flowReadRest() {
+  const cur = flowCur();
+  if (!cur) return;
+  const at = new Date().toISOString(), urls = [];
+  let left = 0;
+  for (const p of FL.queue.slice(FL.idx)) {
+    if (p.is_read) continue;
+    if (p !== cur && isSkimHigh(p)) { left++; continue; }
+    urls.push(p.post_url);
+  }
+  ReadQueue.hold(urls, "flow");
+  flowSetLocal(urls, { is_read: true, read_via: "flow", read_at: at });
+  FL.bulk = { urls, left, idx: FL.idx };
+  FL.idx = FL.queue.length;
+  flowEnd();
+}
+// 流している列と、読み直しで作り直された一覧の両方へ反映する
+function flowSetLocal(urls, state) {
+  const set = new Set(urls);
+  for (const p of FL.queue.concat(allPosts)) if (set.has(p.post_url)) Object.assign(p, state);
+  listDirty = true;
+}
+function flowUndoRest() {
+  const b = FL.bulk;
+  if (!b) return;
+  FL.bulk = null;
+  ReadQueue.dropHeld();
+  flowSetLocal(b.urls, { is_read: false, read_via: null, read_at: null });
+  FL.idx = b.idx; FL.elapsed = 0; FL.marked = false; // 長押ししたカードからやり直す
+  $("flEnd").hidden = true;
+  flowRender();
+  flowRun();
+}
+function flowBulkCommit() {
+  const b = FL.bulk;
+  if (!b) return;
+  FL.bulk = null;
+  b.urls.forEach((u) => ReadQueue.onLocal(u)); // 端末に確保したカードも既読へ
+  ReadQueue.release();
+}
+document.addEventListener("xdash:view", (e) => { if (e.detail.view !== "flow") flowBulkCommit(); });
 // 👍=記録のみ / 👎=記録して次へ(スキップと同じ動き)
 function flowFeedback(v) {
   const p = flowCur();
@@ -4065,14 +4130,28 @@ function flowExit() {
 $("flCard").addEventListener("click", flowToggle);
 $("flPause").addEventListener("click", flowToggle);
 $("flPrev").addEventListener("click", flowPrev);
-$("flSkip").addEventListener("click", flowSkip);
+// スキップは短く押すと次へ、0.6秒押すと残りを既読。長押しのあとに届く click は捨てる。指がずれたら長押しにしない。
+(() => {
+  const btn = $("flSkip");
+  let t = null, fired = false, x = 0, y = 0;
+  const end = () => { clearTimeout(t); t = null; FL.pressing = false; };
+  btn.addEventListener("pointerdown", (e) => {
+    end(); fired = false; x = e.clientX; y = e.clientY; FL.pressing = true;
+    t = setTimeout(() => { end(); fired = true; flowReadRest(); }, FLOW_HOLD_MS);
+  });
+  btn.addEventListener("pointermove", (e) => { if (t && Math.hypot(e.clientX - x, e.clientY - y) > 10) end(); });
+  ["pointerup", "pointercancel", "pointerleave"].forEach((n) => btn.addEventListener(n, end));
+  btn.addEventListener("contextmenu", (e) => e.preventDefault());
+  btn.addEventListener("click", () => { if (fired) { fired = false; return; } flowSkip(); });
+})();
+$("flUndoRest").addEventListener("click", flowUndoRest);
 $("flUp").addEventListener("click", () => flowFeedback(1));
 $("flDown").addEventListener("click", () => flowFeedback(-1));
 $("flListen").addEventListener("click", flowListenThis);
 $("flExit").addEventListener("click", flowExit);
 $("flBack").addEventListener("click", flowExit);
 function setFlowSec(v) { lsSet(K.flowSec, String(v)); $("flSecLabel").textContent = `${flowSec()}秒`; renderSettings(); }
-$("flSecDown").addEventListener("click", () => setFlowSec(Math.max(2, flowSec() - 1)));
+$("flSecDown").addEventListener("click", () => setFlowSec(Math.max(FLOW_SEC_MIN, flowSec() - 1)));
 $("flSecUp").addEventListener("click", () => setFlowSec(Math.min(20, flowSec() + 1)));
 
 // ================================================================ 今日タブのボタン
@@ -4274,7 +4353,7 @@ const Reader = (() => {
     const done = () => { if (key === k) { player = null; key = null; sync(); } };
     player = TTS.createPlayer({
       synth: window.speechSynthesis, Utterance: window.SpeechSynthesisUtterance, getVoice, getRate: rate,
-      pauseMs: Number.isFinite(window.XDASH_PAUSE_MS) ? window.XDASH_PAUSE_MS : 400,
+      pauseMs: Number.isFinite(window.XDASH_PAUSE_MS) ? window.XDASH_PAUSE_MS : 0,
       onDone: done, onStall: done,
     });
     player.play(items, 0);
