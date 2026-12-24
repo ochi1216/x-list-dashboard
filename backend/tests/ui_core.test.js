@@ -7,11 +7,11 @@ const os = require("os");
 const path = require("path");
 const http = require("http");
 const { execFileSync } = require("child_process");
-const { chromium } = require("/opt/node22/lib/node_modules/playwright");
+const { chromium } = require(process.env.XD_PLAYWRIGHT || "/opt/node22/lib/node_modules/playwright"); // 別のPCでは XD_PLAYWRIGHT / XD_CHROME で場所を指定する
 
 const ROOT = path.resolve(__dirname, "../..");
 const TTS_FILE = process.env.TTS === "real" ? path.join(ROOT, "ui/tts.js") : path.join(__dirname, "tts_stub.js");
-const CHROME = "/opt/pw-browsers/chromium-1194/chrome-linux/chrome";
+const CHROME = process.env.XD_CHROME || "/opt/pw-browsers/chromium-1194/chrome-linux/chrome";
 
 // ---- 検証用ヘルパ
 let failures = 0, total = 0;
@@ -673,6 +673,68 @@ const noOverflow = (page) => page.evaluate(() => document.documentElement.scroll
     await s2.ctx.close();
   } catch (e) { check("流す(スキップ)のテストが完走", false, e.stack); }
 
+  // ================================================================ 5f. 流す: 1秒送り・スキップの長押し
+  console.log("\n--- 5f. 流す: 1秒送り・スキップの長押し ---");
+  const skim = (i, score) => mk(i, { listen_tier: "skim", tier_assigned_at: TODAY_T, score });
+  const press = async (p, ms, dx = 0) => {
+    const r = await p.$eval("#flSkip", (e) => { const b = e.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; });
+    await p.mouse.move(r.x, r.y); await p.mouse.down(); if (dx) await p.mouse.move(r.x + dx, r.y); await sleep(ms); await p.mouse.up(); await sleep(150);
+  };
+  try {
+    const s = await open(browser, base, { posts: [skim(1, 3), skim(2, 3), skim(3, 3)], storage: { xdash_flow_sec: "2" } });
+    const p = s.page;
+    await p.click("#btnFlow");
+    await p.click("#flSecDown"); await p.click("#flSecDown");
+    check("1秒: 「−」で1秒まで下げられ、それより下がらない", (await txt(p, "#flSecLabel")) === "1秒", await txt(p, "#flSecLabel"));
+    await until(() => vis(p, "#flEnd"), 6000);
+    await until(() => s.rec.reads.length >= 3, 1500);
+    check("1秒: 自動送りだけで3枚とも既読(via=flow)になる", s.rec.reads.length === 3 && s.rec.reads.every((r) => r.via === "flow") && !(await vis(p, "#flUndoRest")), JSON.stringify(s.rec.reads));
+    await p.click("#flBack");
+    await p.click("#tabBar button[data-tab=settings]"); await sleep(200);
+    check("1秒: 設定に1秒・2秒のボタンがあり、1秒が選ばれている・横スクロールなし", (await p.$eval("#setFlowBtns", (e) => [...e.children].map((b) => b.textContent + (b.classList.contains("on") ? "*" : "")).join(","))) === "1秒*,2秒,3秒,4秒,5秒,6秒,8秒" && (await noOverflow(p)));
+    await s.ctx.close();
+  } catch (e) { check("流す(1秒)のテストが完走", false, e.stack); }
+  try {
+    const s = await open(browser, base, { posts: [skim(1, 5), skim(2, 4), skim(3, 3), skim(4, 3), skim(5, 2), skim(6, null)], storage: { xdash_flow_sec: "20" } });
+    const p = s.page;
+    await p.click("#btnFlow");
+    await press(p, 300);
+    check("長押し: 0.3秒なら普通のスキップ(1枚だけ既読)", /2 \/ 6/.test(await txt(p, "#flPos")) && s.rec.reads.length === 1);
+    await press(p, 800, 40);
+    check("長押し: 指がずれたら長押しにしない", !(await vis(p, "#flEnd")));
+    await s.ctx.close();
+
+    const s2 = await open(browser, base, { posts: [skim(1, 5), skim(2, 4), skim(3, 3), skim(4, 3), skim(5, 2), skim(6, null)], storage: { xdash_flow_sec: "20" } });
+    const p2 = s2.page;
+    const unread = () => p2.evaluate(() => __XD_TEST__.Beta.computeToday().skim.length);
+    await p2.click("#btnFlow");
+    await press(p2, 800);
+    check("長押し: 終了画面・表示中の1枚と残り4枚を既読・4点以上の1枚は残す", (await vis(p2, "#flEnd")) && (await txt(p2, "#flEndMsg")) === "🌊 残り5件を既読にしました。4点以上が1件残っています。" && (await unread()) === 1, await txt(p2, "#flEndMsg"));
+    await p2.evaluate(() => __XD_TEST__.ReadQueue.flush()); await sleep(200);
+    check("長押し: 終了画面にいる間は送らない(ほかの送信が走っても)", s2.rec.reads.length === 0 && (await p2.evaluate(() => __XD_TEST__.ReadQueue.count())) === 5);
+    await p2.click("#flUndoRest"); await sleep(200);
+    check("長押しの取り消し: 1枚目に戻り、6枚とも未読・控えも空・通信なし", !(await vis(p2, "#flEnd")) && /1 \/ 6/.test(await txt(p2, "#flPos")) && (await unread()) === 6 && (await p2.evaluate(() => __XD_TEST__.ReadQueue.count())) === 0 && s2.rec.reads.length === 0 && s2.rec.patches.length === 0);
+    await p2.click("#flSkip"); await sleep(200);
+    check("取り消したあとの短いスキップは普通に効く", /2 \/ 6/.test(await txt(p2, "#flPos")) && s2.rec.reads.length === 1);
+    await press(p2, 800);
+    await p2.click("#flBack");
+    await until(() => s2.rec.reads.length >= 6, 3000);
+    check("長押し→今日へ戻る: まとめて送る(via=flow)・表示中の4点は既読・残りの4点以上なし", s2.rec.reads.length === 6 && s2.rec.reads.every((r) => r.via === "flow") && (await unread()) === 0 && (await p2.evaluate(() => __XD_TEST__.ReadQueue.count())) === 0, JSON.stringify(s2.rec.reads));
+    check("長押し: 横スクロールなし・JSエラーなし", (await noOverflow(p2)) && s2.rec.errors.length === 0, JSON.stringify(s2.rec.errors));
+    await s2.ctx.close();
+
+    // 押している間は進めない(1秒送り)
+    const s3 = await open(browser, base, { posts: [skim(1, 3), skim(2, 3), skim(3, 3)], storage: { xdash_flow_sec: "1" } });
+    await s3.page.click("#btnFlow"); await sleep(600);
+    await press(s3.page, 800);
+    check("長押し: 押している間に次のカードへ進まない(1秒送りでも3枚まとめて)", (await txt(s3.page, "#flEndMsg")).includes("残り3件"), await txt(s3.page, "#flEndMsg"));
+    // 終了画面のままページが閉じても、次に開いたときに送る
+    await s3.page.reload({ waitUntil: "domcontentloaded" });
+    await until(() => s3.rec.reads.length >= 3, 5000);
+    check("長押し: 終了画面のまま閉じても、次に開いたときに送る", s3.rec.reads.length === 3 && s3.rec.reads.every((r) => r.via === "flow"), JSON.stringify(s3.rec.reads));
+    await s3.ctx.close();
+  } catch (e) { check("流す(長押し)のテストが完走", false, e.stack); }
+
   // ================================================================ 5c. 保留の一括既読
   console.log("\n--- 5c. 保留の一括既読 ---");
   try {
@@ -1190,17 +1252,17 @@ const noOverflow = (page) => page.evaluate(() => document.documentElement.scroll
     await s.ctx.close();
   } catch (e) { check("軽微8のテストが完走", false, e.stack); }
 
-  // 軽微9: 「約N分」の見積もりに文間100ms・見出し/本文400msの間を加算
+  // 軽微9: 「約N分」の見積もりに文ごとの待ち10msを加算
   try {
     const s = await open(browser, base, { posts: scenario(70), storage: { ...INTRO, xdash_listen_speed: "1.2" } });
     const p = s.page;
     const r = await p.evaluate(() => {
       const T = __XD_TEST__.Beta.computeToday(); const sp = __XD_TEST__.Beta.listenSpeed();
-      let chars = 0, sent = 0, kind = 0;
-      for (const x of T.listen) { const its = __XD_TEST__.Beta.cardItems(x); its.forEach((it, i) => { chars += it.text.length; sent++; if (i > 0 && it.kind !== its[i - 1].kind) kind++; }); }
-      return { sec: T.listenSec, expect: chars / (6.5 * sp) + sent * 0.1 + kind * 0.4, plain: chars / (6.5 * sp), sent, kind };
+      let chars = 0, sent = 0;
+      for (const x of T.listen) { const its = __XD_TEST__.Beta.cardItems(x); its.forEach((it) => { chars += it.text.length; sent++; }); }
+      return { sec: T.listenSec, expect: chars / (6.5 * sp) + sent * 0.01, plain: chars / (6.5 * sp), sent };
     });
-    check("軽微9: 聴く合計の見積もり秒 = 文字数÷(6.5×速度) + 文数×0.1 + 見出し→本文×0.4", Math.abs(r.sec - r.expect) < 1e-6 && r.sec > r.plain, JSON.stringify(r));
+    check("軽微9: 聴く合計の見積もり秒 = 文字数÷(6.5×速度) + 文数×0.01", Math.abs(r.sec - r.expect) < 1e-6 && r.sec > r.plain, JSON.stringify(r));
     await s.ctx.close();
   } catch (e) { check("軽微9のテストが完走", false, e.stack); }
 

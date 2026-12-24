@@ -7,11 +7,11 @@ const os = require("os");
 const path = require("path");
 const http = require("http");
 const { execFileSync } = require("child_process");
-const { chromium } = require("/opt/node22/lib/node_modules/playwright");
+const { chromium } = require(process.env.XD_PLAYWRIGHT || "/opt/node22/lib/node_modules/playwright"); // 別のPCでは XD_PLAYWRIGHT / XD_CHROME で場所を指定する
 
 const ROOT = path.resolve(__dirname, "../..");
 const TTS_FILE = process.env.TTS === "real" ? path.join(ROOT, "ui/tts.js") : path.join(__dirname, "tts_stub.js");
-const CHROME = "/opt/pw-browsers/chromium-1194/chrome-linux/chrome";
+const CHROME = process.env.XD_CHROME || "/opt/pw-browsers/chromium-1194/chrome-linux/chrome";
 
 let failures = 0, total = 0;
 const check = (label, cond, extra = "") => { total++; if (!cond) failures++; console.log(`${cond ? "OK " : "NG "} ${label}${cond ? "" : " " + extra}`); };

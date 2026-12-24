@@ -408,10 +408,10 @@
     opts = opts || {};
     var synth = opts.synth || (typeof speechSynthesis !== "undefined" ? speechSynthesis : null);
     var Utter = opts.Utterance || (typeof SpeechSynthesisUtterance !== "undefined" ? SpeechSynthesisUtterance : null);
-    var pauseMs = opts.pauseMs == null ? 400 : opts.pauseMs;
+    var pauseMs = opts.pauseMs == null ? 0 : opts.pauseMs; // 見出しと本文の間に足す待ち(既定は足さない)
     var setT = opts.setTimeoutFn || function (f, ms) { return setTimeout(f, ms); };
     var clearT = opts.clearTimeoutFn || function (id) { clearTimeout(id); };
-    var CANCEL_WAIT = 100, START_TIMEOUT = 3000, CPS = 6.5, MIN_FORCE = opts.minForceMs == null ? 2000 : opts.minForceMs;
+    var CANCEL_WAIT = 100, NATURAL_WAIT = 10, START_TIMEOUT = 3000, CPS = 6.5, MIN_FORCE = opts.minForceMs == null ? 2000 : opts.minForceMs;
 
     var items = [], index = 0, status = "idle", token = 0, rateOverride = null;
     var attempt = null, retried = 0, notified = -1;
@@ -428,16 +428,18 @@
       return r > 0 ? r : 1;
     }
 
-    function attemptSpeak() {
+    // natural: 前の文を自然に読み終えた続き。cancel が要らないので、cancel 後の待ち(iOS対策)も省く。
+    //  声が出なければ START_TIMEOUT 後の再試行が cancel と CANCEL_WAIT 付きでやり直す。
+    function attemptSpeak(natural) {
       clearTimers();
       var tok = ++token;
       attempt = { tok: tok, started: false, done: false };
-      cancelSynth();
+      if (!natural) cancelSynth();
       timers.speak = setT(function () {
         timers.speak = null;
         if (tok !== token || status !== "playing") return;
         doSpeak();
-      }, CANCEL_WAIT);
+      }, natural ? NATURAL_WAIT : CANCEL_WAIT);
     }
 
     function doSpeak() {
@@ -495,9 +497,10 @@
       var gap = cur && nx && cur.kind !== nx.kind ? (typeof cur.pauseMs === "number" ? cur.pauseMs : pauseMs) : 0;
       index = next;
       retried = 0;
+      var natural = why === "end";
       if (gap > 0) {
-        timers.next = setT(function () { timers.next = null; if (status === "playing") attemptSpeak(); }, gap);
-      } else attemptSpeak();
+        timers.next = setT(function () { timers.next = null; if (status === "playing") attemptSpeak(natural); }, gap);
+      } else attemptSpeak(natural);
     }
 
     function failAttempt(a, reason) {

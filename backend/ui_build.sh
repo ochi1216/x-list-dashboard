@@ -26,6 +26,6 @@ if html.count("/*TTS:BEGIN*/") != 1 or html.count("/*TTS:END*/") != 1:
 tts = tts.replace("</script", "<\\/script")  # scriptブロックを壊さない
 pat = re.compile(r"/\*TTS:BEGIN\*/.*?/\*TTS:END\*/", re.S)
 new = pat.sub(lambda m: "/*TTS:BEGIN*/\n" + tts + "\n/*TTS:END*/", html, count=1)
-open(out_path, "w", encoding="utf-8").write(new)
+open(out_path, "w", encoding="utf-8", newline="\n").write(new)
 print(f"✅ TTSを展開しました: {out_path} ({len(tts)}文字)")
 PY
