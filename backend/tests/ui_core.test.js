@@ -950,11 +950,11 @@ const noOverflow = (page) => page.evaluate(() => document.documentElement.scroll
     const p = s.page;
     await p.click("#btnListen");
     await until(async () => (await spokenOf(p)).length >= 1, 3000);
-    await p.click("#plSpeed"); // 再生中に 1.2→1.5(rateOverride が付く)
+    await p.selectOption("#plSpeed", "1.5"); // 再生中に 1.2→1.5(rateOverride が付く)
     await sleep(300);
     await p.click("#plToggle"); // 止める
-    await p.click("#plSpeed"); // 停止中に 1.5→1.8
-    check("⑤停止中に速度を変えると設定は1.8になる", (await p.evaluate(() => localStorage.getItem("xdash_listen_speed"))) === "1.8" && (await txt(p, "#plSpeed")) === "1.8x");
+    await p.selectOption("#plSpeed", "1.8"); // 停止中に 1.5→1.8
+    check("⑤停止中に速度を変えると設定は1.8になる", (await p.evaluate(() => localStorage.getItem("xdash_listen_speed"))) === "1.8" && (await p.inputValue("#plSpeed")) === "1.8");
     const n0 = await p.evaluate(() => window.__rates.length);
     await p.click("#plToggle"); // 再開
     // 本物のTTS(TTS=real)は再開時に今の文を読み直す。スタブは再読み上げしないので速度の反映は本物でだけ確認する
@@ -963,6 +963,33 @@ const noOverflow = (page) => page.evaluate(() => document.documentElement.scroll
     check("⑤再開時に変えた速度(1.8)で読み直す(古い速度1.5を持ち越さない)" + (REAL ? "" : "【スタブでは省略】"), !REAL || last === 1.8, `${last}`);
     await s.ctx.close();
   } catch (e) { check("⑤速度のテストが完走", false, e.stack); }
+
+  // ⑤b 速度は一覧から選ぶ(1.5→1.2 が1回で済む)。文字は16px以上(iPhoneの拡大を防ぐ)
+  try {
+    const s = await open(browser, base, { posts: scenario(70), speakMs: 4000, storage: { ...INTRO, xdash_listen_speed: "1.5" } });
+    const p = s.page;
+    await p.click("#btnListen");
+    await until(async () => (await spokenOf(p)).length >= 1, 3000);
+    const opts = (id) => p.$$eval(`${id} option`, (os) => os.map((o) => o.textContent).join(","));
+    const fs = (id) => p.$eval(id, (e) => parseFloat(getComputedStyle(e).fontSize));
+    check("⑤b聴くの速度の候補と、今の速度", (await opts("#plSpeed")) === "0.8x,1x,1.2x,1.5x,1.8x,2x" && (await p.inputValue("#plSpeed")) === "1.5", await opts("#plSpeed"));
+    await p.selectOption("#plSpeed", "1.2");
+    check("⑤b1.5→1.2 を1回で選べて保存される", (await p.evaluate(() => localStorage.getItem("xdash_listen_speed"))) === "1.2");
+    check("⑤b聴くの速度の文字は16px以上", (await fs("#plSpeed")) >= 16);
+    await p.click("#plExit"); await sleep(200);
+    await p.evaluate(() => __XD_TEST__.Beta.setView("list")); await sleep(300);
+    const hit = () => p.evaluate(() => { const b = document.getElementById("btnSpeed").getBoundingClientRect(); const e = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2); return { on: !!e && e.id === "btnSpeed", l: b.left, r: b.right }; });
+    check("⑤b一覧: メニューを閉じている間は、見えない速度を押せない", (await hit()).on === false);
+    await p.click("#btnMore"); await sleep(250);
+    const h = await hit();
+    check("⑤b一覧: 「⋯」を開くと、速度が画面の中に出て押せる", h.on && h.l >= 0 && h.r <= 390, JSON.stringify(h));
+    await p.selectOption("#btnSpeed", "1.25");
+    check("⑤b一覧: 速度を1回で選べる", (await p.evaluate(() => currentSpeedRate)) === 1.25 && (await opts("#btnSpeed")) === "1x,1.25x,1.5x,1.75x,2x,2.5x,3x" && (await fs("#btnSpeed")) >= 16);
+    check("⑤b一覧: 選んだあと欄から離れる(矢印キーでカードを送れる)", (await p.evaluate(() => document.activeElement.id)) !== "btnSpeed");
+    check("⑤bJSエラーなし", s.rec.errors.length === 0, JSON.stringify(s.rec.errors));
+    if (process.env.XD_SHOT) { await p.screenshot({ path: process.env.XD_SHOT + "_list.png" }); }
+    await s.ctx.close();
+  } catch (e) { check("⑤b速度の一覧のテストが完走", false, e.stack); }
 
   // ⑧ 流すは画面が裏のとき停止し既読にしない
   try {
