@@ -417,13 +417,21 @@ const noOverflow = (page) => page.evaluate(() => document.documentElement.scroll
     await s.ctx.close();
 
     // 4b. 2回目以降(要点・保留見出しは出さない) + 次へ(既読)
-    const s2 = await open(browser, base, { posts: scenario(70), digest: DIGEST, speakMs: 1500, storage: { xdash_intro_day: dayKeyOf(NOW) } });
+    const tagged = scenario(70);
+    tagged.find((x) => x.post_url.endsWith("/4")).theme = "Claude";
+    tagged.find((x) => x.post_url.endsWith("/5")).theme = "その他";
+    const s2 = await open(browser, base, { posts: tagged, digest: DIGEST, speakMs: 1500, storage: { xdash_intro_day: dayKeyOf(NOW) } });
     const p2 = s2.page;
     await p2.click("#btnListen");
     await until(async () => (await spokenOf(p2)).length >= 1, 3000);
     check("2回目以降は要点から始まらない(最初は手動昇格カード)", !(await spokenOf(p2))[0].includes("今日の要点") && (await spokenOf(p2)).some((x) => x.includes("昇格した投稿です")));
     check("再生中はカード(桜..)・位置表示・残り時間が出る", (await txt(p2, "#plCard")).includes(titleOfId(4)) && /1 \/ 6/.test(await txt(p2, "#plPos")) && /残り約\d+分/.test(await txt(p2, "#plPos")), `${await txt(p2, "#plPos")}`);
+    const bandOf = () => p2.$$eval("#plCard .theme-band", (els) => els.map((e) => e.textContent));
+    const band4 = await bandOf();
+    const kept = await p2.evaluate(() => JSON.parse(localStorage.getItem("xdash_listen_cache")).posts.filter((x) => x.theme).map((x) => x.theme).sort());
     await p2.click("#plNext"); await sleep(300);
+    const band5 = await bandOf();
+    check("大項目の帯(聴く): 名前を出す・その他は出さない・端末の確保分にも残る", JSON.stringify([band4, band5, kept]) === JSON.stringify([["Claude"], [], ["Claude", "その他"]]), JSON.stringify([band4, band5, kept]));
     check("次へ=既読(via=user)にして次のカードへ", s2.rec.reads.length === 1 && s2.rec.reads[0].url.endsWith("/4") && s2.rec.reads[0].via === "user" && (await txt(p2, "#plCard")).includes(titleOfId(5)) && /2 \/ 6/.test(await txt(p2, "#plPos")), JSON.stringify(s2.rec.reads));
     // 止める・再開
     await p2.click("#plToggle");
@@ -573,19 +581,26 @@ const noOverflow = (page) => page.evaluate(() => document.documentElement.scroll
   try {
     const flowPosts = [
       mk(1, { listen_tier: "skim", tier_assigned_at: TODAY_T, score: 4 }),
-      mk(2, { listen_tier: "skim", tier_assigned_at: TODAY_T, score: 5 }),
+      mk(2, { listen_tier: "skim", tier_assigned_at: TODAY_T, score: 5, theme: "OpenAI" }),
       mk(3, { listen_tier: "skim", tier_assigned_at: TODAY_T, score: 3 }),
     ];
     const s = await open(browser, base, { posts: flowPosts, storage: { xdash_flow_sec: "3" } });
     const p = s.page;
     await p.click("#btnFlow");
     check("流す: 音声なし(読み上げ0)・点数順で最初は5点", (await txt(p, "#flCard")).includes(titleOfId(2)) && (await spokenOf(p)).length === 0 && /1 \/ 3/.test(await txt(p, "#flPos")));
+    const band = await p.evaluate(() => {
+      const c = document.getElementById("flCard"), b = c.querySelector(".theme-band");
+      if (!b) return null;
+      const r = b.getBoundingClientRect(), cr = c.getBoundingClientRect();
+      return { first: c.firstElementChild === b, text: b.textContent, color: b.style.backgroundColor, full: Math.abs(r.width - cr.width) < 1 && Math.abs(r.top - cr.top) < 1 };
+    });
+    check("大項目の帯(流す): カードの上端いっぱいに色と名前", !!band && band.first && band.text === "OpenAI" && band.color === "rgb(0, 112, 122)" && band.full, JSON.stringify(band));
     await sleep(1000);
     check("2秒未満では既読にならない", s.rec.reads.length === 0);
     await until(() => s.rec.reads.length >= 1, 3000);
     check("2秒以上表示で既読(rpc via=flow)", s.rec.reads.length === 1 && s.rec.reads[0].url.endsWith("/2") && s.rec.reads[0].via === "flow", JSON.stringify(s.rec.reads));
     await until(async () => (await txt(p, "#flCard")).includes(titleOfId(1)), 3000);
-    check("約3秒で自動送り(2枚目=4点)", (await txt(p, "#flCard")).includes(titleOfId(1)) && /2 \/ 3/.test(await txt(p, "#flPos")));
+    check("約3秒で自動送り(2枚目=4点)", (await p.$$("#flCard .theme-band")).length === 0 && (await txt(p, "#flCard")).includes(titleOfId(1)) && /2 \/ 3/.test(await txt(p, "#flPos")));
     await sleep(300);
     await p.click("#flListen"); await sleep(200);
     const qf = await queueOf(p);

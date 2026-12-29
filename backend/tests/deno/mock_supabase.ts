@@ -237,7 +237,7 @@ export class MockSupabase {
       summary: null, gist: null, summarized_at: null, tags: null, image_urls: [], score: null, score_state: null,
       score_attempts: 0, summary_attempts: 0, dup_key: null, listen_tier: null, speech_body: null, speech_at: null, manual_action: null,
       llm_lease_until: null, llm_lease_owner: null, codex_sum_released_at: null, codex_score_released_at: null,
-      codex_sum_attempts: 0, codex_score_attempts: 0, ...p,
+      codex_sum_attempts: 0, codex_score_attempts: 0, theme: null, theme_tries: 0, theme_after: null, ...p,
     });
   }
 

@@ -18,6 +18,8 @@ import {
   CODEX_SCORE_BATCH_PROMPT_VERSION, CODEX_SCORE_PROMPT_VERSION, CODEX_SUM_BATCH_PROMPT_VERSION, CODEX_SUM_PROMPT_VERSION,
   matchItems, MAX_ATTEMPTS_CODEX, metricNum, newRids, parseCodexText, planScoreJobs, planSumJobs, REPORT_KINDS,
   sumRoute, validWorkerId,
+  buildThemeJobPrompt, CODEX_THEME_PROMPT_VERSION, planThemeJobs, themeAnswers, THEME_BATCH, THEME_DAYS,
+  THEME_MAX_CLAIM, THEME_MAX_TRIES, THEME_RETRY_MINUTES,
 } from "./_codex_jobs.ts";
 
 const FN = "x-llm-jobs";
@@ -26,7 +28,7 @@ const MAX_JOBS = 8;
 const MAX_CLAIM_POSTS = 80;
 const CFG_KEYS = [
   "kill_switch", "llm_backend_x", "score_enabled", "interest_profile", "cap_opinion",
-  "codex_score_batch", "codex_sum_batch", "codex_lease_minutes", "llm_grace_minutes",
+  "codex_score_batch", "codex_sum_batch", "codex_lease_minutes", "llm_grace_minutes", "theme_enabled",
 ];
 
 type Task = "sum" | "score";
@@ -74,6 +76,7 @@ Deno.serve(async (req: Request) => {
     const profileText = typeof prof.text === "string" ? prof.text.trim() : "";
     const profileVersion = typeof prof.version === "number" ? prof.version : null;
     const capOpinion = cfg.get("cap_opinion") === true;
+    const themeEnabled = cfg.get("theme_enabled") === true;
     const scoreBatch = clampBatch(cfg.get("codex_score_batch"), 10);
     const sumBatch = clampBatch(cfg.get("codex_sum_batch"), 1);
     const leaseMinutes = Math.max(5, Math.min(60, Math.round(Number(cfg.get("codex_lease_minutes") ?? 20)) || 20));
@@ -82,7 +85,7 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({
         ok: true, backend, kill_switch: killSwitch, score_enabled: scoreEnabled, has_profile: !!profileText,
         score_batch: scoreBatch, sum_batch: sumBatch, lease_minutes: leaseMinutes,
-        grace_minutes: Number(cfg.get("llm_grace_minutes") ?? 60),
+        grace_minutes: Number(cfg.get("llm_grace_minutes") ?? 60), theme_enabled: themeEnabled,
       });
     }
 
@@ -119,11 +122,12 @@ Deno.serve(async (req: Request) => {
     // ---------- claim ----------
     if (action === "claim") {
       const task = body.task;
-      if (task !== "sum" && task !== "score") return jsonResponse({ ok: false, error: "bad_task" }, 400);
+      if (task !== "sum" && task !== "score" && task !== "theme") return jsonResponse({ ok: false, error: "bad_task" }, 400);
       if (killSwitch) return jsonResponse({ ok: true, jobs: [], reason: "kill_switch" });
       if (backend !== "codex_first" && backend !== "codex_only") return jsonResponse({ ok: true, jobs: [], reason: "backend_gemini" });
       if (task === "score" && !scoreEnabled) return jsonResponse({ ok: true, jobs: [], reason: "score_disabled" });
       if (task === "score" && !profileText) return jsonResponse({ ok: true, jobs: [], reason: "no_profile" });
+      if (task === "theme" && !themeEnabled) return jsonResponse({ ok: true, jobs: [], reason: "theme_disabled" });
 
       const maxJobs = Math.max(1, Math.min(MAX_JOBS, Math.round(Number(body.max_jobs ?? 4)) || 4));
       const batch = task === "score" ? scoreBatch : sumBatch;
@@ -132,6 +136,8 @@ Deno.serve(async (req: Request) => {
       // 古い open の記録(仮押さえ切れから1時間)を片付ける
       await supabase.from("llm_jobs").update({ status: "released", error: "lease_expired" })
         .eq("status", "open").lt("lease_until", new Date(Date.now() - 3600_000).toISOString());
+
+      if (task === "theme") return await claimTheme(supabase, worker, maxJobs, leaseMinutes);
 
       const lk = await supabase.rpc("llm_claim", {
         p_task: task, p_owner: worker, p_limit: Math.min(MAX_CLAIM_POSTS, batch * maxJobs), p_lease_minutes: leaseMinutes,
@@ -201,10 +207,9 @@ Deno.serve(async (req: Request) => {
       const { data: jobRows } = await supabase.from("llm_jobs").select("job_id,task,worker,status,items,prompt_version")
         .eq("job_id", jobId).eq("worker", worker).eq("status", "open").limit(1);
       const job = (jobRows ?? [])[0] as
-        | { job_id: string; task: Task; items: { rid: string; post_id: string }[]; prompt_version: string | null }
+        | { job_id: string; task: Task | "theme"; items: { rid: string; post_id: string }[]; prompt_version: string | null }
         | undefined;
       if (!job) return jsonResponse({ ok: false, error: "job_not_found" }, 404);
-      const task = job.task;
       const items = Array.isArray(job.items) ? job.items : [];
       const metrics = {
         model: codexModelLabel(body.model).slice(6),
@@ -215,6 +220,9 @@ Deno.serve(async (req: Request) => {
         submitted_at: new Date().toISOString(),
       };
       const postIds = items.map((it) => String(it.post_id));
+
+      if (job.task === "theme") return await submitTheme(supabase, job.job_id, items, body, metrics);
+      const task: Task = job.task;
 
       const failAll = async (status: "failed" | "rejected", why: string) => {
         const n = await countFailure(supabase, worker, task, postIds);
@@ -290,6 +298,79 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ ok: false, error: "internal" }, 500);
   }
 });
+
+// ---------- 大項目の色分け(v1.8.0) ----------
+// 要約・採点と違い、Gemini の予備は無いので仮押さえの列は使わない。待ち時刻(theme_after)と回数(theme_tries)だけで管理する。
+async function claimTheme(db: Db, worker: string, maxJobs: number, leaseMinutes: number): Promise<Response> {
+  const now = Date.now();
+  const { data: rows, error } = await db.from("x_posts").select("id,speech_title,gist,summary,content")
+    .is("theme", null).lt("theme_tries", THEME_MAX_TRIES)
+    .or(`theme_after.is.null,theme_after.lt.${new Date(now).toISOString()}`)
+    .in("listen_tier", ["listen", "skim"]).not("is_read", "is", true).not("gist", "is", null)
+    .gte("fetched_at", new Date(now - THEME_DAYS * 86_400_000).toISOString())
+    .order("fetched_at", { ascending: false }).limit(Math.min(THEME_MAX_CLAIM, THEME_BATCH * maxJobs));
+  if (error) return jsonResponse({ ok: false, error: "claim_failed" }, 500);
+  // deno-lint-ignore no-explicit-any
+  const posts = (rows ?? []) as any[];
+  if (posts.length === 0) return jsonResponse({ ok: true, jobs: [], reason: "empty" });
+
+  const after = new Date(now + THEME_RETRY_MINUTES * 60_000).toISOString();
+  const leaseUntil = new Date(now + leaseMinutes * 60_000).toISOString();
+  const jobs: { job_id: string; task: "theme"; n: number; prompt: string }[] = [];
+  for (const g of planThemeJobs(posts)) {
+    const ids = g.map((p) => String(p.id));
+    const held = await db.from("x_posts").update({ theme_after: after }).in("id", ids);
+    if (held.error) continue;
+    const rids = newRids(g.length);
+    const jobId = crypto.randomUUID();
+    const ins = await db.from("llm_jobs").insert({
+      job_id: jobId, task: "theme", worker, lease_until: leaseUntil, status: "open",
+      prompt_version: CODEX_THEME_PROMPT_VERSION, items: ids.map((id, i) => ({ rid: rids[i], post_id: id })),
+    });
+    if (ins.error) continue;
+    jobs.push({ job_id: jobId, task: "theme", n: g.length, prompt: buildThemeJobPrompt(g, rids) });
+  }
+  return jsonResponse({ ok: true, jobs, to_gemini: 0, deferred: 0, lease_until: leaseUntil });
+}
+
+async function submitTheme(
+  db: Db, jobId: string, items: { rid: string; post_id: string }[], body: Record<string, unknown>,
+  metrics: Record<string, unknown>,
+): Promise<Response> {
+  const parsed = body.ok === true ? parseCodexText(body.text) : null;
+  const answers = themeAnswers(parsed, items.map((it) => it.rid));
+  const byTheme = new Map<string, string[]>();
+  const rest: string[] = [];
+  for (const it of items) {
+    const theme = answers.get(it.rid);
+    if (!theme) { rest.push(String(it.post_id)); continue; }
+    byTheme.set(theme, [...(byTheme.get(theme) ?? []), String(it.post_id)]);
+  }
+  let written = 0, stale = 0;
+  for (const [theme, ids] of byTheme) {
+    const { data, error } = await db.from("x_posts").update({ theme }).in("id", ids).is("theme", null).select("id");
+    const n = error ? 0 : (data ?? []).length;
+    written += n;
+    stale += ids.length - n;
+  }
+  // 答えを使えなかった投稿は回数を数える(3回で打ち切り)
+  if (rest.length) {
+    const { data } = await db.from("x_posts").select("id,theme_tries").in("id", rest).is("theme", null);
+    const byTries = new Map<number, string[]>();
+    for (const r of (data ?? []) as { id: unknown; theme_tries: unknown }[]) {
+      const n = (Number(r.theme_tries) || 0) + 1;
+      byTries.set(n, [...(byTries.get(n) ?? []), String(r.id)]);
+    }
+    for (const [n, ids] of byTries) await db.from("x_posts").update({ theme_tries: n }).in("id", ids);
+  }
+  const reason = body.ok !== true ? sanitizeDetail(body.error, 120) || "worker_error" : parsed === null ? "json" : "";
+  const status = written === items.length ? "done" : written > 0 ? "partial" : parsed === null && body.ok === true ? "rejected" : "failed";
+  await db.from("llm_jobs").update({
+    ...metrics, status, ok_count: written, fail_count: items.length - written,
+    error: reason || (rest.length || stale ? `bad=${rest.length} stale=${stale}` : null),
+  }).eq("job_id", jobId);
+  return jsonResponse({ ok: true, written, failed: rest.length, stale, to_gemini: 0, status });
+}
 
 const releasedCol = (task: Task) => (task === "sum" ? "codex_sum_released_at" : "codex_score_released_at");
 const attemptsCol = (task: Task) => (task === "sum" ? "codex_sum_attempts" : "codex_score_attempts");

@@ -315,6 +315,10 @@
   .fl-card .fl-title .sbadge { height: 26px; min-width: 26px; font-size: 15px; vertical-align: 3px; }
   .fl-card .fl-body { font-size: 16px; line-height: 1.7; color: #d4d4e6; }
   .fl-card img { max-width: 100%; max-height: 28vh; object-fit: contain; border-radius: 10px; align-self: flex-start; }
+  /* 大項目の色の帯(聴く・流すのカードの上端)。色が無い投稿には出さない */
+  .theme-band { flex: 0 0 auto; color: #fff; font-size: 16px; font-weight: 700; line-height: 1.4; padding: 6px 18px; }
+  .pl-card .theme-band { margin: -8px -18px 8px; }
+  .fl-card .theme-band { margin: -12px -18px 0; }
   .fl-prog { height: 4px; background: var(--panel2); margin: 0 12px; border-radius: 2px; overflow: hidden; }
   .fl-prog i { display: block; height: 100%; width: 0; background: var(--accent); }
   #flPaused { text-align: center; color: var(--accent); font-weight: 700; padding: 6px; }
@@ -2384,6 +2388,12 @@ function scoreBadgeHtml(p) {
   const n = scoreNum(p);
   return (n === null ? `<span class="sbadge s0" title="未採点">–</span>` : `<span class="sbadge s${n}" title="点数${n}">${n}</span>`) + fbChipHtml(p);
 }
+// 大項目の色(v1.8.0)。名前はサーバーの THEMES とそろえる。「その他」・未分類は帯を出さない。
+const THEME_COLORS = { "Claude": "#b7501a", "Google": "#1d4ed8", "OpenAI": "#00707a", "Microsoft": "#6d28d9", "ほかのAIツール": "#be2a83", "AIの活用・業界・社会": "#2f7a3a", "テック・世の中": "#5f6368" };
+function themeBandHtml(p) {
+  if (!Object.prototype.hasOwnProperty.call(THEME_COLORS, p.theme)) return "";
+  return `<div class="theme-band" style="background:${THEME_COLORS[p.theme]}">${escapeHtml(p.theme)}</div>`;
+}
 function kindLineHtml(p) {
   const kind = KIND_LABELS[p.score_kind] || "";
   const reason = String(p.score_reason || "").trim();
@@ -3466,7 +3476,7 @@ function buildSequence(opts) {
 }
 
 // ▶押下時に当日の聴く全件を端末に確保する(読み上げに必要な項目だけ)。再読込後に通信できなくても続きから再生できる。
-const SNAP_FIELDS = ["post_url", "author_handle", "author_name", "gist", "summary", "content", "speech_title", "speech_body", "score", "score_kind", "score_reason", "score_state", "scored_model", "manual_action", "manual_at", "listen_tier", "tier_assigned_at", "is_read", "posted_at", "fetched_at", "image_urls"];
+const SNAP_FIELDS = ["post_url", "author_handle", "author_name", "gist", "summary", "content", "speech_title", "speech_body", "score", "score_kind", "score_reason", "score_state", "scored_model", "manual_action", "manual_at", "listen_tier", "tier_assigned_at", "is_read", "posted_at", "fetched_at", "image_urls", "theme"];
 let snapMap = null;
 function snapLoad() {
   if (snapMap) return snapMap;
@@ -3575,7 +3585,7 @@ function renderPlayerSeg() {
       ? `<div class="pl-imgbox"><img class="pl-img" data-i="0" alt="" referrerpolicy="no-referrer" src="${esc(xImageVariant(imgs[0], "medium"))}">${imgs.length > 1
         ? `<div class="pl-thumbs">${imgs.map((u, i) => `<button type="button" class="pl-thumb${i === 0 ? " on" : ""}" data-i="${i}" aria-label="画像${i + 1}"><img alt="" referrerpolicy="no-referrer" src="${esc(xImageVariant(u, "small"))}"></button>`).join("")}</div>` : ""}</div>`
       : "";
-    el.innerHTML = `<div class="pl-title">${scoreBadgeHtml(p)}${titleHtml}</div>${kindLineHtml(p)}${imgHtml}
+    el.innerHTML = `${themeBandHtml(p)}<div class="pl-title">${scoreBadgeHtml(p)}${titleHtml}</div>${kindLineHtml(p)}${imgHtml}
       <div class="pl-body">${esc(bodyOf(p))}</div><div class="pl-meta">${meta}</div>`;
     $("listenView").classList.toggle("has-img", imgs.length > 0);
     plPrefetchNext();
@@ -3965,7 +3975,7 @@ function flowRender() {
   const p = flowCur();
   if (!p) return;
   const img = Array.isArray(p.image_urls) && p.image_urls[0] ? `<img alt="" src="${esc(xImageVariant(p.image_urls[0], "small"))}">` : "";
-  $("flCard").innerHTML = `<div class="fl-title">${scoreBadgeHtml(p)}${esc(titleOf(p))}</div>${kindLineHtml(p)}<div class="fl-body">${esc(bodyOf(p).slice(0, 200))}</div>${img}
+  $("flCard").innerHTML = `${themeBandHtml(p)}<div class="fl-title">${scoreBadgeHtml(p)}${esc(titleOf(p))}</div>${kindLineHtml(p)}<div class="fl-body">${esc(bodyOf(p).slice(0, 200))}</div>${img}
     <div class="pl-meta">${esc(p.author_name || p.author_handle || "")}</div>`;
   $("flPos").textContent = `${FL.idx + 1} / ${FL.queue.length}`;
   $("flProg").style.width = `${Math.min(100, (FL.elapsed / (flowSec() * 1000)) * 100)}%`;

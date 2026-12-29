@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   buildScoreJobPrompt, buildSumJobPrompt, checkScoreItem, checkSumItem, clampBatch, codexModelLabel, looksSecret,
   matchItems, metricNum, newRids, parseCodexText, planScoreJobs, planSumJobs, REPORT_KINDS, SCORE_SHAPE_SINGLE,
-  sumRoute, validWorkerId,
+  sumRoute, validWorkerId, buildThemeJobPrompt, planThemeJobs, themeAnswers, THEMES,
 } from "../functions/_shared/codex_jobs.ts";
 import { buildScoreInput, buildScorePrompt } from "../functions/_shared/scoring.ts";
 import { buildFullPrompt, SHORT_EN_PROMPT, SUMMARY_PROMPT } from "../functions/_shared/summary_prompt.ts";
@@ -164,4 +164,15 @@ test("digestRefreshDecision: 新着のある取得で、見出しより新しい
   assert.equal(digestRefreshDecision({ run, lastSummarizedAt: "2026-12-13T08:00:01Z", digestAt: "2026-12-13T08:00:00Z" }), "refresh");
   assert.equal(digestRefreshDecision({ run, lastSummarizedAt: "2026-12-13T08:00:00Z", digestAt: null }), "refresh");
   assert.equal(digestRefreshDecision({ run: { new_post_count: "2" }, lastSummarizedAt: "2026-12-13T08:00:00Z", digestAt: "bad" }), "refresh");
+});
+
+test("色分け: 40件ずつ・7項目とその他・使える答えだけを取り出す", () => {
+  const posts = Array.from({ length: 85 }, (_, i) => ({ id: i, gist: `題${i}`, summary: "本文" }));
+  assert.deepEqual(planThemeJobs(posts).map((g) => g.length), [40, 40, 5]);
+  assert.deepEqual(THEMES.map(([n]) => n), ["Claude", "Google", "OpenAI", "Microsoft", "ほかのAIツール", "AIの活用・業界・社会", "テック・世の中", "その他"]);
+  const prompt = buildThemeJobPrompt([{ id: 1, speech_title: "読み上げ題", gist: "要点", content: "原文だけ<b>" }], ["pabc234"]);
+  assert.match(prompt, /<post id="pabc234">\n題: 読み上げ題\n本文: 原文だけ＜b＞\n<\/post>/);
+  const got = themeAnswers({ items: [{ id: "a", theme: "Google" }, { id: "b", theme: "google" }, { id: "z", theme: "Google" }, null, { id: "a", theme: "Claude" }] }, ["a", "b"]);
+  assert.deepEqual([...got], [["a", "Google"]]);
+  assert.equal(themeAnswers(null, ["a"]).size, 0);
 });

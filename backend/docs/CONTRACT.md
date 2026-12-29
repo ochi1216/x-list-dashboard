@@ -64,6 +64,7 @@ export async function callGemini(ctx: GeminiCtx, req: GeminiRequest): Promise<Ge
 | x-llm-jobs | true | PC の Codex ワーカー専用(011)。`POST {action,worker,...}`。claim / submit / release / report / status / refresh_digest。秘密は `xd_pipeline_secret_pc` だけ(なければ mode に関わらず 401)。下の「x-llm-jobs」。 |
 
 ## x-llm-jobs(011・PC の Codex ワーカー専用)
+- 大項目の色分け(013・v1.8.0): `status` に `theme_enabled`。`claim {task:"theme"}` は未読の listen/skim(取得3日以内・gist あり・theme なし・theme_tries<3・theme_after を過ぎた)を新しい順に最大240件、40件で1問。取った時点で theme_after を45分先にする(仮押さえの列は使わない)。`submit` は表にある名前だけを `x_posts.theme` に書き、使えなかった投稿は theme_tries を+1。reason に theme_disabled を追加。
 - `worker`: PC が実行ごとに作る ID(`[A-Za-z0-9._:-]{8,64}`)。仮押さえの持ち主になる。
 - `status` → `{backend, kill_switch, score_enabled, has_profile, score_batch, sum_batch, lease_minutes, grace_minutes}`。
 - `claim {task:"sum"|"score", max_jobs≤8}` → `{jobs:[{job_id,task,n,prompt}], to_gemini, deferred, lease_until}` または `{jobs:[], reason}`(kill_switch / backend_gemini / score_disabled / no_profile / empty)。投稿 ID と URL は渡さない(問題文の中はランダムな ID)。採点の重複・本文なし・短文、要約の短い日本語・本文なし・画像の解析が要るものは、その場で手放して Gemini 側へ。採点は指示文が混じる投稿を単独の問題にする。
