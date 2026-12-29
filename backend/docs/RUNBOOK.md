@@ -5,6 +5,7 @@
 - 採点・区分だけ止める: `score_enabled` / `tier_assign_enabled` を false。
 - 自動既読化: `auto_expire_enabled`(暫定中は false。本番化は答え合わせ60件の後)。
 - 旧版へ戻す: `backend/legacy/*.ts` をそのまま再デプロイ(summarize-x-post=v7, generate-digest-summary=v1, TI系=各最新)。新cronは `select cron.unschedule('x_tick');` 等で停止(旧cron jobid 5〜8は残してある)。
+- Codex への移管(v1.7.0)を止める: `llm_backend_x` を `"gemini"` に戻す(管理画面の設定、またはSQL)。Gemini は次の x_tick(5分以内)から仮押さえ・待ちに関係なく全件を拾う。PC のワーカーは claim で `backend_gemini` を受けて何もしない。
 - DBの退避: スキーマ `backup_20261005` に x_posts / fetch_runs / digest_summaries / cron定義の写し。
 
 ## モデル切替
@@ -12,7 +13,7 @@
 - 手動切替: `select model_set_current('gemini-3.5-flash-lite','manual');`
 
 ## 秘密(Vault。名前は xd_ 始まり)
-xd_pipeline_secret_cron(cron→各関数)、xd_pipeline_secret_win(Windows→summarize-x-post用の低権限)、xd_admin_token_key(管理トークン署名)、xd_ntfy_topic、xd_healthcheck_daily_url / weekly_url、xd_anon_jwt。表示・変更は SQL か 管理API(`set_healthcheck`)のみ。リポジトリには置かない。
+xd_pipeline_secret_cron(cron→各関数)、xd_pipeline_secret_win(Windows→summarize-x-post用の低権限)、xd_admin_token_key(管理トークン署名)、xd_ntfy_topic、xd_healthcheck_daily_url / weekly_url、xd_anon_jwt、xd_pipeline_secret_pc(PC の Codex ワーカー→x-llm-jobs。値は PC の ScriptsSecrets に置く)。表示・変更は SQL か 管理API(`set_healthcheck`)のみ。リポジトリには置かない。
 
 ## X専用Geminiキー(越智さんの作業)
 1. Google AI Studio で新しいプロジェクト(例: x-dashboard)を作りAPIキーを発行(請求はプロジェクト単位で見える)。
@@ -53,6 +54,13 @@ xd_pipeline_secret_cron(cron→各関数)、xd_pipeline_secret_win(Windows→sum
 - 戻し: `drop function public.fetch_report(text,text);` と、006の `notify_ops` / `x_hourly` を再適用。
 - 適用後の確認: `select public.fetch_report('invalid_probe','x');` が `{"ok":false,"error":"invalid_kind"}`(通知は飛ばない)。本物の種類で呼ぶと、実際にntfyが鳴る。
 - PC側: `backend/pc/daily-x-fetch.ps1` で `x-follow-list\scripts\daily-x-fetch.ps1` を置き換える。
+
+### 追加: Codex 移管の受け口(v1.7.0・加算と x_tick の置換・冪等)
+- 順番: `20261213_011_codex_jobs.sql` → `x-llm-jobs`(新規・verify_jwt=true) → `score-x-posts` → `summarize-x-post` → `admin-api`。関数は `bash backend/build.sh` で作る(`_scoring.ts`・`_summary_prompt.ts`・`_codex_jobs.ts` が同梱される)。**011 を先に**入れる(関数がビューを読むため)。
+- **006 を再適用すると x_tick が古い版に戻る**ので、006 を再適用したら 009 と 011 も再適用する(tests/sql/run.sh は3つとも再適用する)。
+- 反映しても `llm_backend_x='gemini'` のあいだは動きが変わらない。切り替え(codex_first)は PC 側(M2)ができてから。
+- 適用後の確認(何も変えない): `select public.gemini_ok(now(), now() + interval '1 hour', null);` が true(gemini)。`select count(*) from public.x_posts_gemini_sum;` が x_posts と同じ件数。`select length(public.get_secret('xd_pipeline_secret_pc'));` が 64。`select count(*) from public.llm_claim('sum','check-only-0',1,20);` が 0(gemini なので押さえない)。
+- 戻し: 関数は前の版を再デプロイ(summarize-x-post・score-x-posts は 011 のビューを読むので、**関数を先に戻してから** DB を戻す)。DB は 006(x_tick)と 009 を再適用すれば x_tick が 011 前に戻る。列・表・ビューは残しても害はない(消すなら `drop view public.x_posts_gemini_sum, public.x_posts_gemini_score; drop function public.llm_claim(text,text,int,int); drop function public.gemini_ok(timestamptz,timestamptz,timestamptz); drop table public.llm_jobs;`)。
 
 ### 本番適用前チェック(006の直後・必須)
 anon / authenticated が書ける範囲を確認する。x_posts は `is_read` と `is_starred` の更新だけ、fetch_runs と digest_summaries は SELECT のみ。

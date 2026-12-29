@@ -15,6 +15,30 @@
 - DB・関数の変更なし。
 - 実機(iPhone)での確認が要る項目: 声の間の聞こえ方と文の頭が抜けないこと / 長押しで文字選択やメニューが出ないこと / 1秒送りで画像が間に合うこと。
 
+## v1.7.2 (2026-12-15) 投稿者の集計を「採点の系統」で比べる(M3・監査 M2)
+- 目的: 採点を Codex へ移すと、`author_scoreboard` の基準(最新の scored 行のモデル名と完全一致)が切り替え直後に Codex の数日分だけになり、Codex のモデル名が替わるたびにも母集団が割れる。系統(Codex か Gemini か)で比べ、期間内でいちばん多い系統を基準にする(M3 監査 M2、越智さん承認 12/15)。
+- DB(置換・追加): マイグレーション `20261215_012_scoreboard_family.sql`。`score_family(model)`(`codex:` で始まれば codex、ほかと空は gemini)を追加。`author_scoreboard` の基準を「期間内の scored 行でいちばん多い系統(同数は新しい方)・その系統の最新の scored 行のプロファイル版」に変更。rule 行を常に含め skipped を含めないこと、戻り値の形、判定(12件未満=hold、wilson_lo>=0.6 かつ昇格0=exclude_candidate)は 006 と同じ。権限も同じ(service_role のみ)。weekly_report は変更なし。
+- Gemini の中でモデル名が替わった場合も、012 からは同じ母集団として数える(006 は分けていた)。
+- `threshold_version` は上げない(監査 M1。区分の線は 4 のまま。採点者の違いは `scored_model` で分かる)。
+- テスト: SQL 試験(tests/sql)に 012 の6項目を足し、B の「別モデル」を「別系統」に直した。この PC に Postgres が無いため**未実行**。代わりに本番で、元に戻す形の試し流しを2回行った。(1) 今のデータでは、新旧の結果が完全に同じだった(1,621人・除外候補44人)。(2) Codex の行を少数(12件)入れても母集団外になり、多数(15,000件・モデル名2種)入れると1つの母集団になり、Gemini の行が外れた。
+- 本番反映: 2026-12-15 15:00 ごろ適用済み。適用後の結果は 1,621人・44人で、anon は実行できない。確認のときに `weekly_report()` を直接呼んだため、12/7 の週の週次レポートが 12/15 15:03 に今のデータで作り直された(警告・通知は無し)。
+
+## v1.7.1 (2026-12-13) 要約を書き終えたあとに「前回取得分」の見出しを作り直す(M2・監査 M5)
+- 目的: 取得の手順7(generate-digest-summary の last_run)は要約が付く前に見出しを作る。Codex の経路では要約が後から付くため、見出しが本文の先頭80字のままになる。PC のワーカーが要約を書き終えたあとに作り直す(設計 v1.1 の M2・D2 で越智さんが決定)。
+- x-llm-jobs に `refresh_digest` を追加。最新の取得(fetch_runs)に新着があり、その取得分の投稿の要約(summarized_at)が今の last_run の見出し(digest_summaries.generated_at)より新しいときだけ、generate-digest-summary の last_run を cron の秘密で呼び直す(判定は `_shared/codex_jobs.ts` の `digestRefreshDecision`)。kill_switch 中は呼ばない。秘密の値は応答に出さない。呼び先の失敗は `{ok:false}` で返し、ワーカーは止めない。
+- DB・設定・ほかの関数は変更なし。PC 側のワーカーは home-pc-workspace の `x-follow-list/x_codex_worker.py`(非公開)。
+- テスト: 単体(codex_jobs に1件)、結合(codex.test.ts に refresh_digest の1手順。モックに関数どうしの呼び出しの記録を足した)が合格。
+- v1.7.0 は 2026-12-13 17:30 ごろ本番へ反映済み(score-x-posts v2・summarize-x-post v9・admin-api v2・x-llm-jobs v1)。経路は gemini のまま。
+
+## v1.7.0 (2026-12-13) 要約・採点を PC の Codex へ回す受け口(M1。既定は今までどおり Gemini)
+- 目的: Gemini の前払い切れで止まらないよう、要約・採点を PC の Codex CLI(定額)へ回せるようにする(設計 v1.1・M0 実測 12/13)。読み下し・要点・画像の要約は Gemini のまま。
+- DB(加算・x_tick の置換): マイグレーション `20261213_011_codex_jobs.sql`。x_posts に仮押さえ(`llm_lease_until`/`llm_lease_owner`)と Codex 専用の失敗回数・手放した時刻(`codex_sum_*`/`codex_score_*`)。記録の表 `llm_jobs`(llm_usage には入れない=費用ガード・警報・週次は Gemini だけを数える)。判定 `gemini_ok()` と、それを使うビュー `x_posts_gemini_sum`/`x_posts_gemini_score`、仮押さえ `llm_claim()`。設定 `llm_backend_x`(既定 gemini)・`llm_grace_minutes`(60)・`codex_score_batch`(10)・`codex_sum_batch`(1)・`codex_lease_minutes`(20)。Vault に `xd_pipeline_secret_pc`。x_tick は要約・採点の起動条件に `gemini_ok` を足す(gemini なら 006 と同じ)。
+- 新関数 `x-llm-jobs`(PC 専用の秘密だけ。claim / submit / release / report / status)。問題文・答えの検査(ID の完全一致・本番と同じ上限・秘密の形の文字列)・書き戻し(自分の仮押さえが有効で未処理の投稿だけ)はサーバー側。Codex で2回失敗した投稿は手放して Gemini へ(共通の失敗回数は増やさない)。
+- 変更: summarize-x-post・score-x-posts は定期の対象をビューから読む(手動の post_url 指定は今までどおり)。採点の前処理(重複の鍵・先行投稿の判定)を `_shared/scoring.ts` へ、要約の文面と分類を `_shared/summary_prompt.ts` へ移した(文面は一字一句同じ・x-llm-jobs と共用)。認証に呼び出し元 `pc`(x-llm-jobs でだけ照合)。admin-api に新しい設定キー(`llm_backend_x` はパスフレーズの再入力が必要)。build.sh はソースの `../_shared/<名前>.ts` と共通部品どうしの import を配備物で `./_<名前>.ts` に書き換える。
+- テスト: 単体 268件(新規: codex_jobs 13件・auth 1件)、結合 64手順(既存)+ 10手順(新規 codex.test.ts)がすべて合格(Windows・Node 24・Deno 2.9)。SQL 試験(tests/sql)に 011 の項目を足したが、この PC に Postgres が無いため**未実行**。
+- 本番の試し流し(巻き戻し付き)で、本番の x_posts.id が uuid(試験DB・モックは数値)だと分かり、`llm_claim` の戻り値を text に、x-llm-jobs の ID の扱いを文字列にした。モックの x_posts.id も uuid にした(数値を前提にした実装を試験で見つけるため)。
+- 本番への反映は未実施(手順は RUNBOOK「追加: Codex 移管の受け口(v1.7.0)」)。反映しても `llm_backend_x='gemini'` のあいだは動きが変わらない。
+
 ## v1.6.0 (2026-11-05) 流すの一括既読・保留から流すへ移す
 - DB(追加のみ): `bulk_read_skim(p_dry, p_include_high)` / `bulk_unread_skim(p_at)`(未読の流すを一括既読。既定は点数4以上=枠超え分を除く。15分以内なら取り消し)、`bulk_hold_to_skim(p_dry, p_scores)` / `bulk_undo_hold_to_skim(p_at)`(未読の保留のうち点数1・2を流すへ移す。点数の指定は必須・手動降格は動かさない・tier_initialは変えない・tier_assigned_atを現在時刻にして72時間の自動既読に直ちに掛からない)。マイグレーション 20261105_010_bulk_skim.sql。
 - UI(index_beta.html): 今日タブに「✅ 流すを一括既読にする」、保留の一覧に「🌊 点数1・2を流すへ移す」。件数を確認してから実行し、取り消し帯を出す。

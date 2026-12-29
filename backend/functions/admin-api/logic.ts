@@ -140,6 +140,12 @@ export const CONFIG_SPECS: Record<string, ConfigSpec> = {
   digest_min_new_scored: { kind: "int", min: 1, max: 100 },
   tier_scope_from: { kind: "iso" },
   score_backfill_from: { kind: "iso" },
+  // Codex(PC)への移管(011)。経路の切り替えは影響が大きいのでパスフレーズの再入力を必須にする
+  llm_backend_x: { kind: "enum", values: ["gemini", "codex_first", "codex_only"], protected: true },
+  llm_grace_minutes: { kind: "int", min: 0, max: 1440 },
+  codex_score_batch: { kind: "int", min: 1, max: 20 },
+  codex_sum_batch: { kind: "int", min: 1, max: 20 },
+  codex_lease_minutes: { kind: "int", min: 5, max: 60 },
 };
 
 // config_get で読めるが config_set では変更できないキー(システム管理)

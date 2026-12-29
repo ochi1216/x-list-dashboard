@@ -15,3 +15,4 @@ backend/tests/sql/run.sh        # PGBIN(既定 /usr/lib/postgresql/16/bin)、PGP
 - B: author_scoreboard(rule行を母集団に含め、別モデル・skippedは除外)、weekly_report(週ラベル・割合NULL時の文面・「現在の」除外候補)。
 - C: digest_due(試行から30分以内=false / 40分前=true / 不正値でも例外なし / 古い failed・直近の paused 行は無視 / ok・empty 行から6時間以内=false)、x_hourly の警報(llm_error_rate: 10回未満は無し・50%以上で warn・360分dedupe / tier_stalled: 4時間超で warn・tier_assign無効や確定後は無し)、notify_ops の新6種の日本語ラベル、x_tick の分岐(net.http_postスタブで起動関数名を記録)、x_daily(model-health + generate-digest-summary week)、x_weekly(週次レポートのみ)、cron(x_hourly=`3 * * * *`)、notify_ops の二重送信防止(別セッションがロック保持中は0を返し、解放後は1件送る)。
 - 006 の二重適用(冪等性)。
+- 012: score_family の判定、author_scoreboard が期間内でいちばん多い系統を基準にすること(少数の codex 行は外す・codex が多数ならモデル名が割れても1つの母集団・系統が同じでもプロファイル版が古い行は外す・anon は実行不可)。012 は 006 のあとに再適用してから流す。

@@ -314,7 +314,7 @@ Deno.test({ name: "summarize-x-post", ...T }, async (t) => {
   await t.step("DB読み取り失敗: 500・ロック解放・応答にキー/内部詳細を出さない", async () => {
     fresh();
     supa.addPost({ content: JA_LONG });
-    supa.failTable.set("GET x_posts", Infinity);
+    supa.failTable.set("GET x_posts_gemini_sum", Infinity); // 定期の対象は 011 のビューから読む
     await withFn(env, "summarize-x-post", {}, async (f) => {
       const r = await f.call({});
       eq(r.status, 500, "status");

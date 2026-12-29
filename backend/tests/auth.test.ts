@@ -101,3 +101,18 @@ test("timingSafeEqual: 一致/不一致/長さ違い/マルチバイト", () => 
   assert.equal(timingSafeEqual("あい", "あい"), true);
   assert.equal(timingSafeEqual("あい", "あう"), false);
 });
+
+test("PC の秘密は allow に pc を含む関数でだけ通る(他の関数では秘密なし扱い)", async () => {
+  const sec = { ...SECRETS, xd_pipeline_secret_pc: "pc-secret-CCCC" };
+  const { db, calls } = mk(sec);
+  assert.deepEqual(await checkPipelineAuth(reqWith("pc-secret-CCCC"), { db, mode: "enforce", allow: ["pc"] }), { caller: "pc", ok: true, limited: false });
+  // PC 専用の関数に cron の秘密は通らない
+  assert.deepEqual(await checkPipelineAuth(reqWith("cron-secret-AAAA"), { db, mode: "enforce", allow: ["pc"] }), { caller: "cron", ok: false, limited: false });
+  // 秘密なしは log モードでも、allow に none が無ければ 401
+  assert.deepEqual(await checkPipelineAuth(reqWith(), { db, mode: "log", allow: ["pc"] }), { caller: "none", ok: false, limited: false });
+  // cron 専用の関数では PC の秘密を照合しない(読みにも行かない)
+  clearAuthCache();
+  calls.length = 0;
+  assert.deepEqual(await checkPipelineAuth(reqWith("pc-secret-CCCC"), { db, mode: "enforce", allow: ["cron"] }), { caller: "none", ok: false, limited: false });
+  assert.ok(!calls.some((c) => c.args?.p_name === "xd_pipeline_secret_pc"));
+});
