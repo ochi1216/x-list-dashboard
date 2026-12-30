@@ -156,17 +156,15 @@
   .fab.primary.playing { background: rgba(229,62,62,0.8); color: #fff; border-color: transparent; }
   .fab.auto-moving { background: rgba(49,130,206,0.55); color: #fff; border-color: rgba(49,130,206,0.9); }
   .fab.title-only { background: rgba(72,187,120,0.55); color: #fff; border-color: rgba(72,187,120,0.9); }
-  .fab.speed { font-size: 13px; font-weight: bold; overflow: visible; }
-
-  .speed-hover-group { position: absolute; right: 58px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: row; gap: 5px; opacity: 0; pointer-events: none; transition: opacity 0.15s ease; white-space: nowrap; }
-  .speed-hover-group.visible { opacity: 1; pointer-events: auto; }
-  .speed-hover-btn { width: 38px; height: 38px; border-radius: 19px; background: rgba(15,17,21,0.95); color: #6cb8ff; border: 1px solid rgba(108,184,255,0.45); box-shadow: 0 2px 8px rgba(0,0,0,0.35); display: flex; justify-content: center; align-items: center; cursor: pointer; font-size: 11px; font-weight: bold; touch-action: manipulation; }
-  .speed-hover-btn.active-speed { background: #3182ce; color: #fff; border-color: #3182ce; }
+  /* 文字が16px未満だと、押したときに iPhone が画面を拡大する */
+  .fab.speed { width: 66px; padding: 0; font-size: 16px; font-weight: bold; text-align: center; text-align-last: center; -webkit-appearance: none; appearance: none; }
+  .fab.speed option { background: #0f1115; color: #eee; }
 
   /* 「その他」ボタン（読み上げ速度・投稿者送りをここに格納し、常時表示のFAB列を短くする） */
   .fab.more { font-size: 22px; overflow: visible; }
   .more-menu { position: absolute; right: 58px; bottom: 0; display: flex; flex-direction: row; gap: 5px; opacity: 0; pointer-events: none; transition: opacity 0.15s ease; white-space: nowrap; }
   .more-menu.visible { opacity: 1; pointer-events: auto; }
+  .more-menu:not(.visible) .fab { pointer-events: none; } /* 閉じている間は、見えないボタンを押せないようにする */
 
   @media (min-width: 640px) {
     body { font-size: 14px; padding: 16px; }
@@ -254,6 +252,7 @@
   .overlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 800; background: var(--bg); display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); overflow: hidden; }
   body[data-view="listen"], body[data-view="flow"] { overflow: hidden; }
   .ov-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; }
+  #plSpeed { font-size: 16px; }
   .ov-bar .grow { flex: 1; text-align: center; font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .pl-top { flex: 1 1 50%; min-height: 0; display: flex; flex-direction: column; }
   #plStopped { margin: 8px 12px 0; padding: 14px 10px; border-radius: 14px; background: #4a2036; border: 2px solid var(--accent); color: #fff; font-size: 34px; font-weight: 800; text-align: center; line-height: 1.2; }
@@ -316,6 +315,10 @@
   .fl-card .fl-title .sbadge { height: 26px; min-width: 26px; font-size: 15px; vertical-align: 3px; }
   .fl-card .fl-body { font-size: 16px; line-height: 1.7; color: #d4d4e6; }
   .fl-card img { max-width: 100%; max-height: 28vh; object-fit: contain; border-radius: 10px; align-self: flex-start; }
+  /* 大項目の色の帯(聴く・流すのカードの上端)。色が無い投稿には出さない */
+  .theme-band { flex: 0 0 auto; color: #fff; font-size: 16px; font-weight: 700; line-height: 1.4; padding: 6px 18px; }
+  .pl-card .theme-band { margin: -8px -18px 8px; }
+  .fl-card .theme-band { margin: -12px -18px 0; }
   .fl-prog { height: 4px; background: var(--panel2); margin: 0 12px; border-radius: 2px; overflow: hidden; }
   .fl-prog i { display: block; height: 100%; width: 0; background: var(--accent); }
   #flPaused { text-align: center; color: var(--accent); font-weight: 700; padding: 6px; }
@@ -552,7 +555,7 @@
   <div class="fab primary" id="btnPlayPause" title="読み上げ開始/停止">▶️</div>
   <div class="fab more" id="btnMore" title="その他の操作（読み上げ速度・投稿者送り）">⋯
     <div class="more-menu" id="moreMenu">
-      <div class="fab speed" id="btnSpeed">1.5x<div class="speed-hover-group" id="speedHoverGroup"></div></div>
+      <select class="fab speed" id="btnSpeed" aria-label="読み上げ速度"></select>
       <div class="fab author-nav" id="btnAuthorPrev" title="前の投稿者へ">⏫</div>
       <div class="fab author-nav" id="btnAuthorNext" title="次の投稿者へ">⏬</div>
     </div>
@@ -566,7 +569,7 @@
     <div class="ov-bar">
       <button type="button" class="btn small" id="plExit">✕ 中断</button>
       <span class="grow" id="plPos"></span>
-      <button type="button" class="btn small" id="plSpeed">1.2x</button>
+      <select class="btn small" id="plSpeed" aria-label="聴く速度"></select>
     </div>
     <div id="plStopped" hidden role="status">⏹ 停止中</div>
     <div class="pl-card" id="plCard"></div>
@@ -1805,12 +1808,15 @@ function moveAuthor(delta) {
   if (isPlaying) speakCurrent();
 }
 
+// 速度を選ぶ欄の中身を作り、今の速度を選んだ状態にする(候補に無い速度が保存されていれば、それも候補に足す)
+function fillSpeedSelect(el, list, cur) {
+  const vals = list.includes(cur) ? list : [...list, cur].sort((a, b) => a - b);
+  el.innerHTML = vals.map((v) => `<option value="${v}">${v}x</option>`).join("");
+  el.value = String(cur);
+}
+
 function setSpeed(v) {
   currentSpeedRate = v;
-  const btn = document.getElementById("btnSpeed");
-  const textNode = Array.from(btn.childNodes).find((n) => n.nodeType === Node.TEXT_NODE);
-  if (textNode) textNode.textContent = `${v}x`;
-  buildSpeedHoverGroup();
   if (isPlaying) speakCurrent();
 }
 
@@ -1888,22 +1894,6 @@ function setupCardLongPress(btnEl, direction) {
     moveCard(direction);
   });
   btnEl.addEventListener("pointerleave", () => clearTimeout(pressTimer));
-}
-
-function buildSpeedHoverGroup() {
-  const group = document.getElementById("speedHoverGroup");
-  group.innerHTML = "";
-  for (const v of speedOptions) {
-    const btn = document.createElement("div");
-    btn.className = "speed-hover-btn" + (Math.abs(v - currentSpeedRate) < 0.01 ? " active-speed" : "");
-    btn.textContent = `${v}x`;
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      setSpeed(v);
-      document.getElementById("speedHoverGroup").classList.remove("visible");
-    });
-    group.appendChild(btn);
-  }
 }
 
 function restoreFilterState() {
@@ -2398,6 +2388,12 @@ function scoreBadgeHtml(p) {
   const n = scoreNum(p);
   return (n === null ? `<span class="sbadge s0" title="未採点">–</span>` : `<span class="sbadge s${n}" title="点数${n}">${n}</span>`) + fbChipHtml(p);
 }
+// 大項目の色(v1.8.0)。名前はサーバーの THEMES とそろえる。「その他」・未分類は帯を出さない。
+const THEME_COLORS = { "Claude": "#b7501a", "Google": "#1d4ed8", "OpenAI": "#00707a", "Microsoft": "#6d28d9", "ほかのAIツール": "#be2a83", "AIの活用・業界・社会": "#2f7a3a", "テック・世の中": "#5f6368" };
+function themeBandHtml(p) {
+  if (!Object.prototype.hasOwnProperty.call(THEME_COLORS, p.theme)) return "";
+  return `<div class="theme-band" style="background:${THEME_COLORS[p.theme]}">${escapeHtml(p.theme)}</div>`;
+}
 function kindLineHtml(p) {
   const kind = KIND_LABELS[p.score_kind] || "";
   const reason = String(p.score_reason || "").trim();
@@ -2705,32 +2701,11 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-buildSpeedHoverGroup();
-const speedBtn = document.getElementById("btnSpeed");
-const speedHoverGroup = document.getElementById("speedHoverGroup");
-let speedPressTimer = null;
-let speedLongPressed = false;
-
-speedBtn.addEventListener("pointerdown", () => {
-  speedLongPressed = false;
-  speedPressTimer = setTimeout(() => {
-    speedLongPressed = true;
-    speedHoverGroup.classList.add("visible");
-  }, 450);
-});
-speedBtn.addEventListener("pointerup", (e) => {
-  clearTimeout(speedPressTimer);
-  if (e.target.closest(".speed-hover-btn")) return;
-  if (!speedLongPressed) {
-    let idx = speedOptions.indexOf(currentSpeedRate);
-    if (idx === -1) idx = 0;
-    idx = (idx + 1) % speedOptions.length;
-    setSpeed(speedOptions[idx]);
-  }
-});
-speedBtn.addEventListener("pointerleave", () => clearTimeout(speedPressTimer));
-document.addEventListener("click", (e) => {
-  if (!e.target.closest("#btnSpeed")) speedHoverGroup.classList.remove("visible");
+const speedSel = document.getElementById("btnSpeed");
+fillSpeedSelect(speedSel, speedOptions, currentSpeedRate);
+speedSel.addEventListener("change", () => {
+  setSpeed(parseFloat(speedSel.value));
+  speedSel.blur(); // 選んだあとも、矢印キー・スペースでカードを送れるようにする
 });
 
 // 「その他」ボタン: 読み上げ速度・投稿者送りをここに格納し、常時表示のFAB列を短くする
@@ -3501,7 +3476,7 @@ function buildSequence(opts) {
 }
 
 // ▶押下時に当日の聴く全件を端末に確保する(読み上げに必要な項目だけ)。再読込後に通信できなくても続きから再生できる。
-const SNAP_FIELDS = ["post_url", "author_handle", "author_name", "gist", "summary", "content", "speech_title", "speech_body", "score", "score_kind", "score_reason", "score_state", "scored_model", "manual_action", "manual_at", "listen_tier", "tier_assigned_at", "is_read", "posted_at", "fetched_at", "image_urls"];
+const SNAP_FIELDS = ["post_url", "author_handle", "author_name", "gist", "summary", "content", "speech_title", "speech_body", "score", "score_kind", "score_reason", "score_state", "scored_model", "manual_action", "manual_at", "listen_tier", "tier_assigned_at", "is_read", "posted_at", "fetched_at", "image_urls", "theme"];
 let snapMap = null;
 function snapLoad() {
   if (snapMap) return snapMap;
@@ -3541,7 +3516,7 @@ function updateToggle() {
   const t = $("plToggle");
   t.innerHTML = LP.state === "paused" ? "▶ 再開" : "⏸ 止める";
 }
-function updateSpeedBtn() { $("plSpeed").textContent = `${listenSpeed()}x`; }
+function updateSpeedBtn() { fillSpeedSelect($("plSpeed"), SPEEDS, listenSpeed()); }
 
 // ---- 聴くモード: 画像・タイトルのリンク
 // DB由来の値なので https の画像だけ、リンクは x.com / twitter.com の投稿だけを使う
@@ -3610,7 +3585,7 @@ function renderPlayerSeg() {
       ? `<div class="pl-imgbox"><img class="pl-img" data-i="0" alt="" referrerpolicy="no-referrer" src="${esc(xImageVariant(imgs[0], "medium"))}">${imgs.length > 1
         ? `<div class="pl-thumbs">${imgs.map((u, i) => `<button type="button" class="pl-thumb${i === 0 ? " on" : ""}" data-i="${i}" aria-label="画像${i + 1}"><img alt="" referrerpolicy="no-referrer" src="${esc(xImageVariant(u, "small"))}"></button>`).join("")}</div>` : ""}</div>`
       : "";
-    el.innerHTML = `<div class="pl-title">${scoreBadgeHtml(p)}${titleHtml}</div>${kindLineHtml(p)}${imgHtml}
+    el.innerHTML = `${themeBandHtml(p)}<div class="pl-title">${scoreBadgeHtml(p)}${titleHtml}</div>${kindLineHtml(p)}${imgHtml}
       <div class="pl-body">${esc(bodyOf(p))}</div><div class="pl-meta">${meta}</div>`;
     $("listenView").classList.toggle("has-img", imgs.length > 0);
     plPrefetchNext();
@@ -3957,11 +3932,8 @@ $("plBackA").addEventListener("click", leaveListen);
 $("plBackB").addEventListener("click", leaveListen);
 $("plResume").addEventListener("click", () => { beep(); showInterruptPanel(false); startResume(); });
 $("plMoreTen").addEventListener("click", () => { showFinishPanel(false); startExtraTen(); });
-$("plSpeed").addEventListener("click", () => {
-  let i = SPEEDS.findIndex((v) => Math.abs(v - listenSpeed()) < 0.01);
-  i = (i + 1) % SPEEDS.length;
-  lsSet(K.speed, String(SPEEDS[i]));
-  updateSpeedBtn();
+$("plSpeed").addEventListener("change", () => {
+  lsSet(K.speed, $("plSpeed").value);
   if (LP.player) LP.player.setRate(listenSpeed()); // 停止中に変えても再開時にその速度で読む
 });
 
@@ -4003,7 +3975,7 @@ function flowRender() {
   const p = flowCur();
   if (!p) return;
   const img = Array.isArray(p.image_urls) && p.image_urls[0] ? `<img alt="" src="${esc(xImageVariant(p.image_urls[0], "small"))}">` : "";
-  $("flCard").innerHTML = `<div class="fl-title">${scoreBadgeHtml(p)}${esc(titleOf(p))}</div>${kindLineHtml(p)}<div class="fl-body">${esc(bodyOf(p).slice(0, 200))}</div>${img}
+  $("flCard").innerHTML = `${themeBandHtml(p)}<div class="fl-title">${scoreBadgeHtml(p)}${esc(titleOf(p))}</div>${kindLineHtml(p)}<div class="fl-body">${esc(bodyOf(p).slice(0, 200))}</div>${img}
     <div class="pl-meta">${esc(p.author_name || p.author_handle || "")}</div>`;
   $("flPos").textContent = `${FL.idx + 1} / ${FL.queue.length}`;
   $("flProg").style.width = `${Math.min(100, (FL.elapsed / (flowSec() * 1000)) * 100)}%`;

@@ -13,7 +13,7 @@ FUNCS_DIR="$ROOT/functions"
 SHARED_DIR="$FUNCS_DIR/_shared"
 DIST_DIR="$ROOT/dist"
 
-ALL_FUNCS=(summarize-x-post score-x-posts generate-digest-summary admin-api model-health summarize-ti-news summarize-ti-news-headline summarize-ti-lesson)
+ALL_FUNCS=(summarize-x-post score-x-posts x-llm-jobs generate-digest-summary admin-api model-health summarize-ti-news summarize-ti-news-headline summarize-ti-lesson)
 if [ "$#" -gt 0 ]; then FUNCS=("$@"); else FUNCS=("${ALL_FUNCS[@]}"); fi
 
 errors=0
@@ -56,6 +56,10 @@ for fn in "${FUNCS[@]}"; do
   (cd "$src" && find . -type f ! -name '*.test.ts' -print0 | while IFS= read -r -d '' f; do
      mkdir -p "$out/$(dirname "$f")"; cp "$f" "$out/$f"
    done)
+  # ソースで `../_shared/<名前>.ts` と書いた import は、配備物では `./_<名前>.ts` に書き換える
+  # (Node の単体テストがソースのまま import できるように。index.ts の `./_<名前>.ts` 形式はそのまま使える)
+  find "$out" -type f -name '*.ts' -print0 | xargs -0 -r sed -i -E \
+    "s#((from|import)[[:space:]]*[\"'])\.\./_shared/([A-Za-z0-9_-]+)\.ts([\"'])#\1./_\3.ts\4#g"
 
   # 共通部品のコピー(_<名前>.ts への import を検出。コピーした共通部品が更に import する場合も追う)
   changed=1
@@ -71,6 +75,8 @@ for fn in "${FUNCS[@]}"; do
           if [ -f "$out/$base" ]; then continue; fi
           if [ -f "$SHARED_DIR/$name.ts" ]; then
             cp "$SHARED_DIR/$name.ts" "$out/_$name.ts"
+            # 共通部品どうしの import(`./<名前>.ts`)は `./_<名前>.ts` に書き換える
+            sed -i -E "s#((from|import)[[:space:]]*[\"'])\./([A-Za-z0-9-][A-Za-z0-9_-]*)\.ts([\"'])#\1./_\3.ts\4#g" "$out/_$name.ts"
             changed=1
           fi
         fi

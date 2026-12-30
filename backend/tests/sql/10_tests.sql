@@ -152,7 +152,7 @@ create function pg_temp.addps(h text, k int, sc int, st text, model text, pv int
 select pg_temp.addps('rule_au', 6, 1, 'scored', 'm1', 1, now() - interval '3 days');
 select pg_temp.addps('rule_au', 6, 1, 'rule', null, null, now() - interval '1 hour');       -- 最新行が rule でも基準のモデルは m1 になる
 select pg_temp.addps('good', 12, 5, 'scored', 'm1', 1, now() - interval '2 hours');
-select pg_temp.addps('oldmodel', 12, 1, 'scored', 'm0', 1, now() - interval '5 days');       -- 別モデル -> 除外
+select pg_temp.addps('oldmodel', 12, 1, 'scored', 'codex:m0', 1, now() - interval '5 days'); -- 別系統(012 から系統で比べる) -> 除外
 select pg_temp.addps('skip_au', 12, null, 'skipped', null, null, now() - interval '3 hours'); -- 短文日本語 -> score NULL で除外
 select pg_temp.addps('few', 3, 1, 'rule', null, null, now() - interval '3 hours');
 select pg_temp.chk('B rule行を母集団に含める: rule_au n=12, exclude_candidate',
@@ -475,6 +475,108 @@ begin
   perform pg_temp.chk('009 anon に fetch_report の EXECUTE がある・notify_ops は無い', has_function_privilege('anon', 'public.fetch_report(text,text)', 'execute') and not has_function_privilege('anon', 'public.notify_ops()', 'execute'));
   delete from vault.secrets where name = 'xd_ntfy_topic';
 end $$;
+
+-- ============ 011: Codex への移管(gemini_ok・llm_claim・x_tick・権限) ============
+do $$
+declare ids bigint[]; n int; c text;
+begin
+  perform pg_temp.reset_state();
+  -- gemini(既定): 常に true
+  delete from public.tuning_config where key = 'llm_backend_x';
+  perform pg_temp.chk('011 既定(設定なし)は gemini_ok=true(仮押さえ中でも)',
+    public.gemini_ok(now(), now() + interval '10 minutes', null));
+  insert into public.tuning_config(key, value) values ('llm_backend_x', '"gemini"') on conflict (key) do update set value = excluded.value;
+  perform pg_temp.chk('011 gemini は gemini_ok=true', public.gemini_ok(now(), null, null));
+  -- codex_first
+  update public.tuning_config set value = '"codex_first"' where key = 'llm_backend_x';
+  update public.tuning_config set value = '60' where key = 'llm_grace_minutes';
+  perform pg_temp.chk('011 codex_first: 待ちの時間内は false', not public.gemini_ok(now() - interval '10 minutes', null, null));
+  perform pg_temp.chk('011 codex_first: 待ちを過ぎたら true', public.gemini_ok(now() - interval '61 minutes', null, null));
+  perform pg_temp.chk('011 codex_first: 手放したら待ちの時間内でも true', public.gemini_ok(now(), null, now()));
+  perform pg_temp.chk('011 codex_first: 仮押さえ中は待ちを過ぎても false', not public.gemini_ok(now() - interval '2 hours', now() + interval '5 minutes', null));
+  perform pg_temp.chk('011 codex_first: 仮押さえが切れていれば true(待ちを過ぎている)', public.gemini_ok(now() - interval '2 hours', now() - interval '1 minute', null));
+  -- codex_only
+  update public.tuning_config set value = '"codex_only"' where key = 'llm_backend_x';
+  perform pg_temp.chk('011 codex_only: 待ちを過ぎても false', not public.gemini_ok(now() - interval '5 hours', null, null));
+  perform pg_temp.chk('011 codex_only: 手放したものは true', public.gemini_ok(now() - interval '5 hours', null, now()));
+
+  -- llm_claim(要約): 新しい順に押さえる。別の持ち主は押さえられない。待ちを過ぎたものは codex_first では押さえない
+  update public.tuning_config set value = '"codex_first"' where key = 'llm_backend_x';
+  insert into public.x_posts(post_url, author_handle, content, fetched_at) values
+    ('c1', 'a', 'x', now() - interval '5 minutes'), ('c2', 'a', 'x', now() - interval '6 minutes'), ('c3', 'a', 'x', now() - interval '2 hours');
+  select array_agg(id) into ids from public.llm_claim('sum', 'pc-w1', 10, 20);
+  perform pg_temp.chk('011 llm_claim(sum) は待ちの時間内の2件', cardinality(ids) = 2, ids::text);
+  perform pg_temp.chk('011 llm_claim は持ち主と期限を付ける', (select count(*) from public.x_posts where llm_lease_owner = 'pc-w1' and llm_lease_until > now() + interval '19 minutes') = 2);
+  select count(*) into n from public.llm_claim('sum', 'pc-w2', 10, 20);
+  perform pg_temp.chk('011 押さえ済みは別の持ち主が押さえられない', n = 0, n::text);
+
+  -- x_tick: codex_first で、要約の対象が押さえ済み・待ちを過ぎたもの(c3)だけなら、c3 があるので起こす
+  truncate net._log;
+  perform public.x_tick();
+  perform pg_temp.chk('011 x_tick: 待ちを過ぎた投稿があれば要約を起こす', pg_temp.called() like '%summarize-x-post%', pg_temp.called());
+  delete from public.x_posts where post_url = 'c3';
+  truncate net._log;
+  perform public.x_tick();
+  perform pg_temp.chk('011 x_tick: 押さえ済み・待ちの時間内だけなら要約を起こさない', pg_temp.called() not like '%summarize-x-post%', pg_temp.called());
+  update public.x_posts set codex_sum_released_at = now(), llm_lease_until = null, llm_lease_owner = null where post_url = 'c1';
+  truncate net._log;
+  perform public.x_tick();
+  perform pg_temp.chk('011 x_tick: 手放したら要約を起こす', pg_temp.called() like '%summarize-x-post%', pg_temp.called());
+  -- gemini に戻すと 006 と同じ(押さえ済みでも起こす)
+  update public.tuning_config set value = '"gemini"' where key = 'llm_backend_x';
+  update public.x_posts set codex_sum_released_at = null, llm_lease_until = now() + interval '10 minutes', llm_lease_owner = 'pc-w1';
+  truncate net._log;
+  perform public.x_tick();
+  perform pg_temp.chk('011 x_tick: gemini では仮押さえに関係なく起こす', pg_temp.called() like '%summarize-x-post%', pg_temp.called());
+  select count(*) into n from public.llm_claim('sum', 'pc-w3', 10, 20);
+  perform pg_temp.chk('011 llm_claim: gemini では何も押さえない', n = 0, n::text);
+
+  -- ビュー: gemini では x_posts と同じ件数
+  perform pg_temp.chk('011 ビュー(sum)は gemini で x_posts と同じ件数', (select count(*) from public.x_posts_gemini_sum) = (select count(*) from public.x_posts));
+
+  -- 権限
+  perform pg_temp.chk('011 anon は llm_jobs・ビューを読めない',
+    not has_table_privilege('anon', 'public.llm_jobs', 'select') and not has_table_privilege('anon', 'public.x_posts_gemini_sum', 'select')
+    and not has_table_privilege('anon', 'public.x_posts_gemini_score', 'select'));
+  perform pg_temp.chk('011 anon は llm_claim を実行できない', not has_function_privilege('anon', 'public.llm_claim(text,text,int,int)', 'execute'));
+  perform pg_temp.chk('011 anon は新しい列を書けない', not has_column_privilege('anon', 'public.x_posts', 'llm_lease_owner', 'update')
+    and not has_column_privilege('anon', 'public.x_posts', 'codex_sum_released_at', 'update'));
+  perform pg_temp.chk('011 PC の秘密が作られている(64文字)', length(public.get_secret('xd_pipeline_secret_pc')) = 64);
+  perform pg_temp.chk('011 設定の初期値は gemini 以外を入れない(既にあれば変えない)',
+    (select count(*) from public.tuning_config where key in ('llm_grace_minutes', 'codex_score_batch', 'codex_sum_batch', 'codex_lease_minutes')) = 4);
+  update public.tuning_config set value = '"gemini"' where key = 'llm_backend_x';
+end $$;
+
+-- ============ 012: author_scoreboard の基準を系統で決める ============
+select pg_temp.reset_state();
+-- 期間内は gemini 系統が多い(Codex は2種類のモデル名に割れている)。最新の scored 行は codex。
+select pg_temp.addps('gem_low', 12, 1, 'scored', 'gemini-2.5-flash-lite', 1, now() - interval '5 days');
+select pg_temp.addps('gem_null', 12, 1, 'scored', null, 1, now() - interval '6 days');            -- モデル名が空 = gemini 系統
+select pg_temp.addps('cx_a', 6, 1, 'scored', 'codex:gpt-a', 1, now() - interval '2 hours');
+select pg_temp.addps('cx_a', 6, 1, 'scored', 'codex:gpt-b', 1, now() - interval '1 hour');
+select pg_temp.chk('012 score_family: codex:… は codex、それ以外と空は gemini',
+  public.score_family('codex:gpt-a') = 'codex' and public.score_family('gemini-2.5-flash-lite') = 'gemini' and public.score_family(null) = 'gemini');
+select pg_temp.chk('012 期間内でいちばん多い系統(gemini)を基準にする: 最新が codex でも gemini 行を数える',
+  (select n = 12 and verdict = 'exclude_candidate' from public.author_scoreboard(4) where author_handle = 'gem_low')
+  and (select n = 12 from public.author_scoreboard(4) where author_handle = 'gem_null'),
+  (select string_agg(author_handle || ':' || n || '/' || verdict, ',') from public.author_scoreboard(4)));
+select pg_temp.chk('012 基準でない系統(codex)は母集団外',
+  not exists (select 1 from public.author_scoreboard(4) where author_handle = 'cx_a'));
+-- codex が多数になると、モデル名が違っても1つの母集団として数える
+select pg_temp.addps('cx_a', 20, 1, 'scored', 'codex:gpt-b', 1, now() - interval '3 hours');
+select pg_temp.addps('cx_b', 6, 5, 'scored', 'codex:gpt-a', 1, now() - interval '4 hours');
+select pg_temp.chk('012 codex が多数: モデル名が割れても cx_a は 32件で exclude_candidate',
+  (select n = 32 and verdict = 'exclude_candidate' from public.author_scoreboard(4) where author_handle = 'cx_a'),
+  (select string_agg(author_handle || ':' || n || '/' || verdict, ',') from public.author_scoreboard(4)));
+select pg_temp.chk('012 codex が多数: gemini 行は母集団外',
+  not exists (select 1 from public.author_scoreboard(4) where author_handle in ('gem_low', 'gem_null')));
+-- 同じ系統でもプロファイル版が違えば外す(基準の系統の最新 scored 行の版)
+select pg_temp.addps('cx_oldpv', 12, 1, 'scored', 'codex:gpt-b', 0, now() - interval '5 hours');
+select pg_temp.chk('012 系統が同じでもプロファイル版が古ければ母集団外',
+  not exists (select 1 from public.author_scoreboard(4) where author_handle = 'cx_oldpv'));
+select pg_temp.chk('012 anon は score_family・author_scoreboard を実行できない',
+  not has_function_privilege('anon', 'public.score_family(text)', 'execute')
+  and not has_function_privilege('anon', 'public.author_scoreboard(int)', 'execute'));
 
 -- ============ 結果 ============
 \o

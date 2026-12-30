@@ -417,13 +417,21 @@ const noOverflow = (page) => page.evaluate(() => document.documentElement.scroll
     await s.ctx.close();
 
     // 4b. 2回目以降(要点・保留見出しは出さない) + 次へ(既読)
-    const s2 = await open(browser, base, { posts: scenario(70), digest: DIGEST, speakMs: 1500, storage: { xdash_intro_day: dayKeyOf(NOW) } });
+    const tagged = scenario(70);
+    tagged.find((x) => x.post_url.endsWith("/4")).theme = "Claude";
+    tagged.find((x) => x.post_url.endsWith("/5")).theme = "その他";
+    const s2 = await open(browser, base, { posts: tagged, digest: DIGEST, speakMs: 1500, storage: { xdash_intro_day: dayKeyOf(NOW) } });
     const p2 = s2.page;
     await p2.click("#btnListen");
     await until(async () => (await spokenOf(p2)).length >= 1, 3000);
     check("2回目以降は要点から始まらない(最初は手動昇格カード)", !(await spokenOf(p2))[0].includes("今日の要点") && (await spokenOf(p2)).some((x) => x.includes("昇格した投稿です")));
     check("再生中はカード(桜..)・位置表示・残り時間が出る", (await txt(p2, "#plCard")).includes(titleOfId(4)) && /1 \/ 6/.test(await txt(p2, "#plPos")) && /残り約\d+分/.test(await txt(p2, "#plPos")), `${await txt(p2, "#plPos")}`);
+    const bandOf = () => p2.$$eval("#plCard .theme-band", (els) => els.map((e) => e.textContent));
+    const band4 = await bandOf();
+    const kept = await p2.evaluate(() => JSON.parse(localStorage.getItem("xdash_listen_cache")).posts.filter((x) => x.theme).map((x) => x.theme).sort());
     await p2.click("#plNext"); await sleep(300);
+    const band5 = await bandOf();
+    check("大項目の帯(聴く): 名前を出す・その他は出さない・端末の確保分にも残る", JSON.stringify([band4, band5, kept]) === JSON.stringify([["Claude"], [], ["Claude", "その他"]]), JSON.stringify([band4, band5, kept]));
     check("次へ=既読(via=user)にして次のカードへ", s2.rec.reads.length === 1 && s2.rec.reads[0].url.endsWith("/4") && s2.rec.reads[0].via === "user" && (await txt(p2, "#plCard")).includes(titleOfId(5)) && /2 \/ 6/.test(await txt(p2, "#plPos")), JSON.stringify(s2.rec.reads));
     // 止める・再開
     await p2.click("#plToggle");
@@ -573,19 +581,26 @@ const noOverflow = (page) => page.evaluate(() => document.documentElement.scroll
   try {
     const flowPosts = [
       mk(1, { listen_tier: "skim", tier_assigned_at: TODAY_T, score: 4 }),
-      mk(2, { listen_tier: "skim", tier_assigned_at: TODAY_T, score: 5 }),
+      mk(2, { listen_tier: "skim", tier_assigned_at: TODAY_T, score: 5, theme: "OpenAI" }),
       mk(3, { listen_tier: "skim", tier_assigned_at: TODAY_T, score: 3 }),
     ];
     const s = await open(browser, base, { posts: flowPosts, storage: { xdash_flow_sec: "3" } });
     const p = s.page;
     await p.click("#btnFlow");
     check("流す: 音声なし(読み上げ0)・点数順で最初は5点", (await txt(p, "#flCard")).includes(titleOfId(2)) && (await spokenOf(p)).length === 0 && /1 \/ 3/.test(await txt(p, "#flPos")));
+    const band = await p.evaluate(() => {
+      const c = document.getElementById("flCard"), b = c.querySelector(".theme-band");
+      if (!b) return null;
+      const r = b.getBoundingClientRect(), cr = c.getBoundingClientRect();
+      return { first: c.firstElementChild === b, text: b.textContent, color: b.style.backgroundColor, full: Math.abs(r.width - cr.width) < 1 && Math.abs(r.top - cr.top) < 1 };
+    });
+    check("大項目の帯(流す): カードの上端いっぱいに色と名前", !!band && band.first && band.text === "OpenAI" && band.color === "rgb(0, 112, 122)" && band.full, JSON.stringify(band));
     await sleep(1000);
     check("2秒未満では既読にならない", s.rec.reads.length === 0);
     await until(() => s.rec.reads.length >= 1, 3000);
     check("2秒以上表示で既読(rpc via=flow)", s.rec.reads.length === 1 && s.rec.reads[0].url.endsWith("/2") && s.rec.reads[0].via === "flow", JSON.stringify(s.rec.reads));
     await until(async () => (await txt(p, "#flCard")).includes(titleOfId(1)), 3000);
-    check("約3秒で自動送り(2枚目=4点)", (await txt(p, "#flCard")).includes(titleOfId(1)) && /2 \/ 3/.test(await txt(p, "#flPos")));
+    check("約3秒で自動送り(2枚目=4点)", (await p.$$("#flCard .theme-band")).length === 0 && (await txt(p, "#flCard")).includes(titleOfId(1)) && /2 \/ 3/.test(await txt(p, "#flPos")));
     await sleep(300);
     await p.click("#flListen"); await sleep(200);
     const qf = await queueOf(p);
@@ -950,11 +965,11 @@ const noOverflow = (page) => page.evaluate(() => document.documentElement.scroll
     const p = s.page;
     await p.click("#btnListen");
     await until(async () => (await spokenOf(p)).length >= 1, 3000);
-    await p.click("#plSpeed"); // 再生中に 1.2→1.5(rateOverride が付く)
+    await p.selectOption("#plSpeed", "1.5"); // 再生中に 1.2→1.5(rateOverride が付く)
     await sleep(300);
     await p.click("#plToggle"); // 止める
-    await p.click("#plSpeed"); // 停止中に 1.5→1.8
-    check("⑤停止中に速度を変えると設定は1.8になる", (await p.evaluate(() => localStorage.getItem("xdash_listen_speed"))) === "1.8" && (await txt(p, "#plSpeed")) === "1.8x");
+    await p.selectOption("#plSpeed", "1.8"); // 停止中に 1.5→1.8
+    check("⑤停止中に速度を変えると設定は1.8になる", (await p.evaluate(() => localStorage.getItem("xdash_listen_speed"))) === "1.8" && (await p.inputValue("#plSpeed")) === "1.8");
     const n0 = await p.evaluate(() => window.__rates.length);
     await p.click("#plToggle"); // 再開
     // 本物のTTS(TTS=real)は再開時に今の文を読み直す。スタブは再読み上げしないので速度の反映は本物でだけ確認する
@@ -963,6 +978,33 @@ const noOverflow = (page) => page.evaluate(() => document.documentElement.scroll
     check("⑤再開時に変えた速度(1.8)で読み直す(古い速度1.5を持ち越さない)" + (REAL ? "" : "【スタブでは省略】"), !REAL || last === 1.8, `${last}`);
     await s.ctx.close();
   } catch (e) { check("⑤速度のテストが完走", false, e.stack); }
+
+  // ⑤b 速度は一覧から選ぶ(1.5→1.2 が1回で済む)。文字は16px以上(iPhoneの拡大を防ぐ)
+  try {
+    const s = await open(browser, base, { posts: scenario(70), speakMs: 4000, storage: { ...INTRO, xdash_listen_speed: "1.5" } });
+    const p = s.page;
+    await p.click("#btnListen");
+    await until(async () => (await spokenOf(p)).length >= 1, 3000);
+    const opts = (id) => p.$$eval(`${id} option`, (os) => os.map((o) => o.textContent).join(","));
+    const fs = (id) => p.$eval(id, (e) => parseFloat(getComputedStyle(e).fontSize));
+    check("⑤b聴くの速度の候補と、今の速度", (await opts("#plSpeed")) === "0.8x,1x,1.2x,1.5x,1.8x,2x" && (await p.inputValue("#plSpeed")) === "1.5", await opts("#plSpeed"));
+    await p.selectOption("#plSpeed", "1.2");
+    check("⑤b1.5→1.2 を1回で選べて保存される", (await p.evaluate(() => localStorage.getItem("xdash_listen_speed"))) === "1.2");
+    check("⑤b聴くの速度の文字は16px以上", (await fs("#plSpeed")) >= 16);
+    await p.click("#plExit"); await sleep(200);
+    await p.evaluate(() => __XD_TEST__.Beta.setView("list")); await sleep(300);
+    const hit = () => p.evaluate(() => { const b = document.getElementById("btnSpeed").getBoundingClientRect(); const e = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2); return { on: !!e && e.id === "btnSpeed", l: b.left, r: b.right }; });
+    check("⑤b一覧: メニューを閉じている間は、見えない速度を押せない", (await hit()).on === false);
+    await p.click("#btnMore"); await sleep(250);
+    const h = await hit();
+    check("⑤b一覧: 「⋯」を開くと、速度が画面の中に出て押せる", h.on && h.l >= 0 && h.r <= 390, JSON.stringify(h));
+    await p.selectOption("#btnSpeed", "1.25");
+    check("⑤b一覧: 速度を1回で選べる", (await p.evaluate(() => currentSpeedRate)) === 1.25 && (await opts("#btnSpeed")) === "1x,1.25x,1.5x,1.75x,2x,2.5x,3x" && (await fs("#btnSpeed")) >= 16);
+    check("⑤b一覧: 選んだあと欄から離れる(矢印キーでカードを送れる)", (await p.evaluate(() => document.activeElement.id)) !== "btnSpeed");
+    check("⑤bJSエラーなし", s.rec.errors.length === 0, JSON.stringify(s.rec.errors));
+    if (process.env.XD_SHOT) { await p.screenshot({ path: process.env.XD_SHOT + "_list.png" }); }
+    await s.ctx.close();
+  } catch (e) { check("⑤b速度の一覧のテストが完走", false, e.stack); }
 
   // ⑧ 流すは画面が裏のとき停止し既読にしない
   try {

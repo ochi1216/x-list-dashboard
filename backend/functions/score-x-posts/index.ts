@@ -4,11 +4,11 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 import { callGemini, makeGeminiDb, reportGeminiAuthError, resolveGeminiBase } from "./_gemini.ts";
 import { checkPipelineAuth } from "./_auth.ts";
 import {
-  buildSpeechPrompt, checkSpeechNumbers, classifyForScoring, dupKey, normalizeBody,
-  parseSpeechResult, PROMPT_VERSION, scoreWithLlm, SPEECH_SCHEMA,
+  buildSpeechPrompt, checkSpeechNumbers, classifyForScoring, findEarlierDuplicate,
+  parseSpeechResult, PROMPT_VERSION, saveDupKey, scoreWithLlm, SPEECH_SCHEMA,
 } from "./_scoring.ts";
 import {
-  type Cfg, envErrorDetail, failureClass, failureUpdate, hasEarlierDuplicate, mapPool, parseCfg, ruleFields,
+  type Cfg, envErrorDetail, failureClass, failureUpdate, mapPool, parseCfg, ruleFields,
   sanitize, speechDecision, speechSaveFields, targetFrom, wantRescore,
 } from "./logic.ts";
 
@@ -80,8 +80,9 @@ Deno.serve(async (req: Request) => {
       await reportGeminiAuthError(db, status);
     };
     const from = targetFrom(cfg);
+    // 対象は Gemini が手を付けてよい投稿だけ(011 のビュー。llm_backend_x='gemini' なら x_posts と同じ)
     const baseQuery = (head: boolean) => {
-      let q = supabase.from("x_posts")
+      let q = supabase.from("x_posts_gemini_score")
         .select(head ? "id" : "id,post_url,author_handle,content,summary,image_urls,posted_at,fetched_at,score_attempts,dup_key",
           head ? { count: "exact", head: true } : undefined)
         .not("summary", "is", null).is("score_state", null).lt("score_attempts", 3)
@@ -113,29 +114,10 @@ Deno.serve(async (req: Request) => {
       // 1) dup_key を先に全件保存(新しい順に処理しても先行投稿を参照できるように)
       const keys = new Map<number, string | null>();
       await mapPool(posts, CONCURRENCY, async (p) => {
-        const k = normalizeBody(p.content) ? await dupKey(p.author_handle, p.content) : null;
-        keys.set(p.id, k);
-        if (k !== p.dup_key) {
-          await supabase.from("x_posts").update({ dup_key: k }).eq("id", p.id);
-          p.dup_key = k;
-        }
+        keys.set(p.id, await saveDupKey(supabase, p));
       }, () => Date.now() > scoreDeadline);
 
-      const findDup = async (p: Post): Promise<boolean> => {
-        const k = keys.get(p.id);
-        if (!k) return false;
-        const mine = p.posted_at ?? p.fetched_at;
-        if (!mine) return false;
-        const lo = new Date(Date.parse(mine) - 14 * 86_400_000).toISOString();
-        const [a, b] = await Promise.all([
-          supabase.from("x_posts").select("post_url,posted_at").eq("dup_key", k)
-            .neq("post_url", p.post_url).gte("posted_at", lo).lte("posted_at", mine).limit(20),
-          supabase.from("post_scores").select("post_url,posted_at").eq("dup_key", k)
-            .neq("post_url", p.post_url).gte("posted_at", lo).lte("posted_at", mine).limit(20),
-        ]);
-        const cands = [...((a.data ?? []) as []), ...((b.data ?? []) as [])];
-        return hasEarlierDuplicate(p, cands);
-      };
+      const findDup = (p: Post): Promise<boolean> => findEarlierDuplicate(supabase, p, keys.get(p.id) ?? null);
 
       let stop = false;
       let transportFails = 0;

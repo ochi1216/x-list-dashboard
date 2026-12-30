@@ -59,14 +59,12 @@ Deno.serve(async (req: Request) => {
     const budget = createBudget(TIME_BUDGET_MS);
     const limit = resolveLimit(body.limit);
 
-    let query = supabase
-      .from("x_posts")
-      .select("post_url, author_handle, author_name, content, image_urls, summary_attempts");
-    if (body.post_url) {
-      query = query.eq("post_url", body.post_url);
-    } else {
-      query = query.is("gist", null).lt("summary_attempts", MAX_ATTEMPTS).limit(limit);
-    }
+    // 手動の指定(post_url)は今までどおり x_posts から。定期の対象は Gemini が手を付けてよい投稿だけ
+    // (011 のビュー。Codex が押さえている・待ちの時間内のものを除く。llm_backend_x='gemini' なら x_posts と同じ)
+    const cols = "post_url, author_handle, author_name, content, image_urls, summary_attempts";
+    const query = body.post_url
+      ? supabase.from("x_posts").select(cols).eq("post_url", body.post_url)
+      : supabase.from("x_posts_gemini_sum").select(cols).is("gist", null).lt("summary_attempts", MAX_ATTEMPTS).limit(limit);
     const { data: posts, error: fetchError } = await query;
 
     if (fetchError) {

@@ -1,7 +1,5 @@
 // score-x-posts の分岐ロジック(純粋関数。import なし)。
 
-export const DUP_WINDOW_DAYS = 14;
-export const DAY_MS = 86_400_000;
 export const MAX_ATTEMPTS = 3;
 
 export interface Cfg {
@@ -58,28 +56,7 @@ export function targetFrom(cfg: Cfg): string | null {
   return cfg.backfillEnabled ? cfg.scoreBackfillFrom : cfg.tierScopeFrom;
 }
 
-export interface DupSelf { post_url: string; posted_at?: string | null; fetched_at?: string | null }
-export interface DupCand { post_url: string; posted_at?: string | null }
-
-function ts(v: string | null | undefined): number | null {
-  if (!v) return null;
-  const t = Date.parse(v);
-  return Number.isNaN(t) ? null : t;
-}
-
-// 自分より前(posted_at が小さい。同時刻は post_url 昇順で小さい)かつ14日以内の同一dup_key投稿があるか
-export function hasEarlierDuplicate(self: DupSelf, cands: DupCand[], windowDays = DUP_WINDOW_DAYS): boolean {
-  const mine = ts(self.posted_at) ?? ts(self.fetched_at);
-  if (mine === null) return false;
-  const from = mine - windowDays * DAY_MS;
-  for (const c of cands) {
-    if (c.post_url === self.post_url) continue;
-    const t = ts(c.posted_at);
-    if (t === null || t < from || t > mine) continue;
-    if (t < mine || (t === mine && c.post_url < self.post_url)) return true;
-  }
-  return false;
-}
+// 重複の判定(hasEarlierDuplicate)は _shared/scoring.ts へ移した(x-llm-jobs と共用)。
 
 export interface RuleFields {
   score: number;

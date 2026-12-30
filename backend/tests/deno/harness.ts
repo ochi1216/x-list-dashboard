@@ -2,7 +2,11 @@
 import { MockGemini } from "./mock_gemini.ts";
 import { MockSupabase } from "./mock_supabase.ts";
 
-export const BACKEND = new URL("../../", import.meta.url).pathname.replace(/\/$/, "");
+// Windows では URL の pathname が "/C:/..." になるので先頭の "/" を外す(Linux の動きは変わらない)
+export const BACKEND = (() => {
+  const p = decodeURIComponent(new URL("../../", import.meta.url).pathname).replace(/\/$/, "");
+  return Deno.build.os === "windows" ? p.replace(/^\/([A-Za-z]:)/, "$1") : p;
+})();
 
 export async function build(): Promise<void> {
   const r = await new Deno.Command("bash", { args: [`${BACKEND}/build.sh`], stdout: "piped", stderr: "piped" }).output();
