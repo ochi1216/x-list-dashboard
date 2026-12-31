@@ -16,7 +16,7 @@ import {
   buildScoreJobPrompt, buildSumJobPrompt, checkScoreItem, checkSumItem, clampBatch, codexModelLabel, DIGEST_LIST_NAME,
   digestRefreshDecision,
   CODEX_SCORE_BATCH_PROMPT_VERSION, CODEX_SCORE_PROMPT_VERSION, CODEX_SUM_BATCH_PROMPT_VERSION, CODEX_SUM_PROMPT_VERSION,
-  matchItems, MAX_ATTEMPTS_CODEX, metricNum, newRids, parseCodexText, planScoreJobs, planSumJobs, REPORT_KINDS,
+  matchItems, MAX_ATTEMPTS_CODEX, metricNum, newRids, parseBoostInterests, parseCodexText, planScoreJobs, planSumJobs, REPORT_KINDS,
   sumRoute, validWorkerId,
   buildThemeJobPrompt, CODEX_THEME_PROMPT_VERSION, planThemeJobs, themeAnswers, THEME_BATCH, THEME_DAYS,
   THEME_MAX_CLAIM, THEME_MAX_TRIES, THEME_RETRY_MINUTES,
@@ -29,6 +29,7 @@ const MAX_CLAIM_POSTS = 80;
 const CFG_KEYS = [
   "kill_switch", "llm_backend_x", "score_enabled", "interest_profile", "cap_opinion",
   "codex_score_batch", "codex_sum_batch", "codex_lease_minutes", "llm_grace_minutes", "theme_enabled",
+  "codex_boost_interests",
 ];
 
 type Task = "sum" | "score";
@@ -77,6 +78,7 @@ Deno.serve(async (req: Request) => {
     const profileVersion = typeof prof.version === "number" ? prof.version : null;
     const capOpinion = cfg.get("cap_opinion") === true;
     const themeEnabled = cfg.get("theme_enabled") === true;
+    const boostInterests = parseBoostInterests(cfg.get("codex_boost_interests"));
     const scoreBatch = clampBatch(cfg.get("codex_score_batch"), 10);
     const sumBatch = clampBatch(cfg.get("codex_sum_batch"), 1);
     const leaseMinutes = Math.max(5, Math.min(60, Math.round(Number(cfg.get("codex_lease_minutes") ?? 20)) || 20));
@@ -258,7 +260,7 @@ Deno.serve(async (req: Request) => {
           continue;
         }
         if (task === "score") {
-          const r = checkScoreItem(matched.get(it.rid), p, capOpinion);
+          const r = checkScoreItem(matched.get(it.rid), p, capOpinion, boostInterests);
           if (!r) { bad.push(String(p.id)); continue; }
           const { data: up, error } = await supabase.from("x_posts").update({
             score: r.score, score_raw: r.raw, score_kind: r.kind, score_reason: r.reason, cap_reason: r.capReason,

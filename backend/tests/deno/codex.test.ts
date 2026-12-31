@@ -163,6 +163,24 @@ Deno.test({ name: "x-llm-jobs", ...T }, async (t) => {
     });
   });
 
+  await t.step("採点: 新発表の3点は、設定に関心の id があるときだけ4点で保存する(元の点は3のまま)", async () => {
+    for (const [value, want] of [[["W1"], [4, 3, "news_boost"]], [[], [3, 3, null]], [null, [3, 3, null]]] as const) {
+      fresh();
+      if (value !== null) supa.setCfg("codex_boost_interests", value);
+      const p = supa.addPost({ content: JA_LONG, summary: "要約", gist: "要旨", summarized_at: minsAgo(3), fetched_at: minsAgo(8) });
+      await withFn(env, "x-llm-jobs", {}, async (f) => {
+        const r = await claim(f, "score");
+        const evidence = JA_LONG.slice(0, 12);
+        const ans = { kind: "news", evidence, score: 3, interest: "W1", reason: "理由" };
+        const ok = await submit(f, r.jobs[0].job_id, JSON.stringify(ans)); // 1件だけの問題は ID なしの形で答える
+        eq(ok.json.written, 1, "書き戻し");
+        const d = post(p.id);
+        eq([d.score, d.score_raw, d.cap_reason], [...want], `設定 ${JSON.stringify(value)}`);
+        eq(supa.rows("score_runs").at(-1)?.score_raw, 3, "score_runs は元の点");
+      });
+    }
+  });
+
   await t.step("仮押さえが切れた後の submit は書かない(stale)。Gemini 側が先に書いたものも上書きしない", async () => {
     fresh();
     const a = supa.addPost({ content: JA_LONG, fetched_at: minsAgo(5) });
