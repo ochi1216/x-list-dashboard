@@ -2,7 +2,7 @@
 // 問題文は本番の文面(scoring.ts / summary_prompt.ts)をそのまま使い、Codex には responseSchema が無いので
 // 末尾に「出力の形」を足す。まとめ投げは M0(12/13)で試した文面と同じ。
 import {
-  applyCaps, buildScoreInput, buildScorePrompt, hasInjection, parseScoreResult, type PostLike,
+  applyCaps, buildScoreInput, buildScorePrompt, evidenceInInput, hasInjection, parseScoreResult, type PostLike,
 } from "./scoring.ts";
 import { buildFullPrompt, classifyContent, needsImageAnalysis, SHORT_EN_PROMPT, SUMMARY_PROMPT } from "./summary_prompt.ts";
 
@@ -81,12 +81,26 @@ export interface ScoreItemResult {
   capReason: string | null;
 }
 
+// 新発表の3点を4点に上げる関心の id(設定 codex_boost_interests)。配列でない・形の違う値は使わない(=上げない)
+export function parseBoostInterests(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.filter((x): x is string => typeof x === "string" && /^[A-Z][0-9]{1,2}$/.test(x));
+}
+
 // 1件の答えの検査(本番と同じ parseScoreResult + applyCaps。出力に秘密の形の文字列があれば捨てる)
-export function checkScoreItem(obj: unknown, post: PostLike, capOpinion: boolean): ScoreItemResult | null {
+// Codex は関心に合う新発表も3点に留めやすいので、根拠が入力にある3点だけ4点にする(score_raw は3のまま。cap_reason=news_boost)
+export function checkScoreItem(
+  obj: unknown, post: PostLike, capOpinion: boolean, boostInterests: string[] = [],
+): ScoreItemResult | null {
   const p = parseScoreResult(obj);
   if (!p) return null;
   if (looksSecret(`${p.evidence} ${p.reason} ${p.interest}`)) return null;
-  const caps = applyCaps({ raw: p.raw, kind: p.kind, evidence: p.evidence, input: buildScoreInput(post), flags: { capOpinion } });
+  const input = buildScoreInput(post);
+  const caps = applyCaps({ raw: p.raw, kind: p.kind, evidence: p.evidence, input, flags: { capOpinion } });
+  if (p.kind === "news" && p.raw === 3 && caps.score === 3 && caps.capReason === null
+    && boostInterests.includes(p.interest) && evidenceInInput(p.evidence, input)) {
+    return { score: 4, raw: p.raw, kind: p.kind, interest: p.interest, evidence: p.evidence, reason: p.reason, capReason: "news_boost" };
+  }
   return { score: caps.score, raw: p.raw, kind: p.kind, interest: p.interest, evidence: p.evidence, reason: p.reason, capReason: caps.capReason };
 }
 
